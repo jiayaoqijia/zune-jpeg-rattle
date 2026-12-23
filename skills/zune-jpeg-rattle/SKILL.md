@@ -59,7 +59,7 @@ headers.decode_headers()?;                       // the size, without decoding
 - At most 16384 × 16384 pixels and 100 scans.
 - Damaged streams are read on as the crate reads on in most cases, but not in all of them.
 - The whole stream is in memory, and every coefficient is kept until the last scan.
-- It is 3 to 8 times slower than the crate.
+- It is 1.4 to 3 times slower than the crate.
 
 ## Prove with it
 
@@ -69,6 +69,7 @@ directly:
 | Function | Contract, in terms of `jpeg_math`'s `specs` |
 |:--|:--|
 | `jpeg_math::idct(v)` | `idct v.old`: the crate's integer IDCT, or 64 copies of `flat (v 0)` when the AC coefficients are 0 |
+| `jpeg_math::idct_fast(v)` | `idct v.now`: the same samples, computed on eight lanes at once; `v` is left as it was |
 | `jpeg_math::lookup_table(counts, values)`, `jpeg_math::decode(lookup, counts, values, bits)` | `decode counts values (bits % 65536)`: the symbol and length of the code that the 16 bits start with, or 0 |
 | `jpeg_math::canonical(counts)` | `Some (codes …)`, the codes of C.2 for each symbol in order, exactly when there are at most 16 lengths and no length's codes overflow |
 | `jpeg_math::segment_byte(data, pos)` | the next byte of a scan, its stuffed zero skipped, and a marker left in place |

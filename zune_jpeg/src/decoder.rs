@@ -29,9 +29,10 @@ struct Component {
     pred: i32,
     /// The quantizers in natural order, as they were when the component's last scan began.
     q: [i32; 64],
-    /// The coefficients of every block of the padded plane, 64 to a block, row after row of blocks: in i32 for a
-    /// sequential image, in i16 for a progressive one, as the crate keeps them.
-    coeffs: Vec<[i32; 64]>,
+    /// For a sequential image, the samples of the padded plane, each block's IDCT written as soon as it is decoded;
+    /// 128, the IDCT of a block of zeros, where no block was. For a progressive one, the coefficients of every
+    /// block, 64 to a block, row after row of blocks, in i16 as the crate keeps them.
+    plane: Vec<u8>,
     coeffs16: Vec<[i16; 64]>,
     /// For a progressive image, the Al of the last scan of each coefficient, or -1 before its first, and those of
     /// the first ten before the last scan of the component.
@@ -343,7 +344,7 @@ impl<'a> JpegDecoder<'a> {
                 dc: 0,
                 ac: 0,
                 pred: 0,
-                coeffs: Vec::new(),
+                plane: Vec::new(),
                 coeffs16: Vec::new(),
                 bits: [-1; 64],
                 prev_bits: [-1; 10],
@@ -388,7 +389,7 @@ impl<'a> JpegDecoder<'a> {
             if progressive {
                 self.components[k].coeffs16 = vec![[0; 64]; bw * bh];
             } else {
-                self.components[k].coeffs = vec![[0; 64]; bw * bh];
+                self.components[k].plane = vec![128; bw * bh * 64];
             }
             k += 1;
         }
@@ -816,8 +817,15 @@ impl<'a> JpegDecoder<'a> {
         block[0] = pred;
         let c = &mut self.components[ci];
         c.pred = pred;
-        if base < c.coeffs.len() {
-            c.coeffs[base] = block;
+        let stride = c.bw * 8;
+        if base < c.bw * c.bh && c.plane.len() == c.bw * c.bh * 64 {
+            let samples = samples(&block, &c.q);
+            let mut yy = 0;
+            while yy < 8 {
+                let at = (by * 8 + yy) * stride + bx * 8;
+                c.plane[at..at + 8].copy_from_slice(&samples[yy * 8..yy * 8 + 8]);
+                yy += 1;
+            }
         }
     }
 
@@ -826,10 +834,9 @@ impl<'a> JpegDecoder<'a> {
         if self.components.is_empty() {
             return Err(DecodeErrors::Format("no frame"));
         }
-        let full_w = self.mcu_x * self.h_max * 8;
         let luma = self.options.out == ColorSpace::Luma;
         let wanted = if luma { 1 } else { self.components.len() };
-        let mut planes: Vec<Vec<u16>> = Vec::new();
+        let mut planes: Vec<Vec<u8>> = Vec::new();
         let mut k = 0;
         while k < wanted {
             let plane = self.plane(k);
@@ -838,146 +845,143 @@ impl<'a> JpegDecoder<'a> {
         }
         let rgb = self.is_rgb();
         let per = if luma { 1 } else { 3 };
-        let mut out: Vec<u8> = vec![0; self.width * self.height * per];
-        let mut o = 0;
+        let w = self.width;
+        let mut out: Vec<u8> = vec![0; w * self.height * per];
+        // One row of each component at full size, upsampled from its plane as it is needed.
+        let mut rows: Vec<Vec<u8>> = Vec::new();
+        let mut k = 0;
+        while k < wanted {
+            rows.push(vec![0; self.components[k].bw * 8 * (self.h_max / self.components[k].h)]);
+            k += 1;
+        }
         let mut y = 0;
         while y < self.height {
-            let mut i = y * full_w;
-            let end = i + self.width;
-            if luma || planes.len() == 1 {
-                let p0 = &planes[0];
-                while i < end {
-                    let l = p0[i] as u8;
-                    out[o] = l;
-                    if !luma {
-                        out[o + 1] = l;
-                        out[o + 2] = l;
-                    }
-                    o += per;
-                    i += 1;
+            let mut k = 0;
+            while k < wanted {
+                self.full_row(k, &planes[k], y, &mut rows[k]);
+                k += 1;
+            }
+            let row = &mut out[y * w * per..(y + 1) * w * per];
+            if luma {
+                row.copy_from_slice(&rows[0][..w]);
+            } else if wanted == 1 {
+                jpeg_math::gray_row(&rows[0][..w], row);
+            } else if rgb {
+                let mut x = 0;
+                while x < w {
+                    row[3 * x] = rows[0][x];
+                    row[3 * x + 1] = rows[1][x];
+                    row[3 * x + 2] = rows[2][x];
+                    x += 1;
                 }
             } else {
-                let (p0, p1, p2) = (&planes[0], &planes[1], &planes[2]);
-                while i < end {
-                    let (a, b, c) = (p0[i] as u8, p1[i] as u8, p2[i] as u8);
-                    let (cr, cg, cb) = if rgb { (a, b, c) } else { jpeg_math::ycc_to_rgb(a, b, c) };
-                    out[o] = cr;
-                    out[o + 1] = cg;
-                    out[o + 2] = cb;
-                    o += 3;
-                    i += 1;
-                }
+                jpeg_math::rgb_row(&rows[0][..w], &rows[1][..w], &rows[2][..w], row);
             }
             y += 1;
         }
         Ok(out)
     }
 
-    /// The samples of component `k`, upsampled to the full padded size, row after row.
-    fn plane(&self, k: usize) -> Vec<u16> {
+    /// Row `y` of component `k` at full size, from its padded plane: upsampled by `zune-jpeg`'s fancy filters for
+    /// 2 × 1, 1 × 2 and 2 × 2, by repetition for the other ratios.
+    fn full_row(&self, k: usize, p: &[u8], y: usize, out: &mut [u8]) {
         let c = &self.components[k];
         let stride = c.bw * 8;
         let rows = c.bh * 8;
-        let mut p: Vec<u16> = vec![0; stride * rows];
-        let smooth = if self.progressive { self.smoothing() } else { false };
-        let mut by = 0;
-        while by < c.bh {
-            let mut bx = 0;
-            while bx < c.bw {
-                let base = by * c.bw + bx;
-                let samples = if self.progressive {
-                    if smooth {
+        let hs = self.h_max / c.h;
+        let vs = self.v_max / c.v;
+        let out_w = stride * hs;
+        let sy = y / vs;
+        if sy >= rows || out.len() < out_w {
+            return;
+        }
+        let cur = &p[sy * stride..(sy + 1) * stride];
+        let out = &mut out[..out_w];
+        if hs == 1 && vs == 1 {
+            out.copy_from_slice(cur);
+            return;
+        }
+        let vis_w = (self.width * c.h + self.h_max - 1) / self.h_max;
+        let fancy = (hs == 2 && vs == 1 && vis_w > 2) || (hs == 1 && vs == 2) || (hs == 2 && vs == 2 && vis_w > 2);
+        if !fancy {
+            let mut x = 0;
+            while x < out_w {
+                out[x] = cur[x / hs];
+                x += 1;
+            }
+        } else if vs == 1 {
+            jpeg_math::widen2(cur, out);
+        } else {
+            let down = y % 2 == 1;
+            let near_row = if down { if sy + 1 >= rows { sy } else { sy + 1 } } else if sy == 0 { 0 } else { sy - 1 };
+            let near = &p[near_row * stride..(near_row + 1) * stride];
+            if hs == 1 {
+                jpeg_math::blend2(cur, near, down, out);
+            } else {
+                jpeg_math::hv_row(cur, near, out);
+            }
+        }
+    }
+
+    /// The samples of component `k` at its own size, padded past its visible samples.
+    fn plane(&mut self, k: usize) -> Vec<u8> {
+        let progressive = self.progressive;
+        let c = &self.components[k];
+        let stride = c.bw * 8;
+        let rows = c.bh * 8;
+        let mut p: Vec<u8> = if progressive { vec![0; stride * rows] } else { Vec::new() };
+        if progressive {
+            let smooth = self.smoothing();
+            let mut by = 0;
+            while by < c.bh {
+                let mut bx = 0;
+                while bx < c.bw {
+                    let base = by * c.bw + bx;
+                    let samples = if smooth {
                         let mut v = jpeg_math::dequantize16(&c.coeffs16[base], &c.q);
                         self.smooth(k, bx, by, &mut v);
                         jpeg_math::idct(&mut v)
                     } else {
                         samples16(&c.coeffs16[base], &c.q)
+                    };
+                    let mut yy = 0;
+                    while yy < 8 {
+                        let at = (by * 8 + yy) * stride + bx * 8;
+                        p[at..at + 8].copy_from_slice(&samples[yy * 8..yy * 8 + 8]);
+                        yy += 1;
                     }
-                } else {
-                    samples(&c.coeffs[base], &c.q)
-                };
-                let mut yy = 0;
-                while yy < 8 {
-                    let row = &mut p[(by * 8 + yy) * stride + bx * 8..(by * 8 + yy) * stride + bx * 8 + 8];
-                    let mut xx = 0;
-                    while xx < 8 {
-                        row[xx] = samples[yy * 8 + xx] as u16;
-                        xx += 1;
-                    }
-                    yy += 1;
+                    bx += 1;
                 }
-                bx += 1;
+                by += 1;
             }
-            by += 1;
+        } else {
+            p = std::mem::take(&mut self.components[k].plane);
+            if p.len() != stride * rows {
+                p = vec![128; stride * rows];
+            }
         }
-        // Past the visible samples, each row repeats its last one (`jpeg_math::pad_row`), and each row below them
+        let c = &self.components[k];
+        // Past the visible samples, each row repeats its last one (`jpeg_math::pad_row8`), and each row below them
         // repeats the last visible row.
         let vis_w = (self.width * c.h + self.h_max - 1) / self.h_max;
         let vis_h = (self.height * c.v + self.v_max - 1) / self.v_max;
         if vis_w < stride {
             let mut y = 0;
             while y < vis_h && y < rows {
-                let row = jpeg_math::pad_row(&p[y * stride..(y + 1) * stride], vis_w, stride);
-                let mut x = vis_w;
-                while x < stride {
-                    p[y * stride + x] = row[x];
-                    x += 1;
-                }
+                jpeg_math::pad_row8(&mut p[y * stride..(y + 1) * stride], vis_w);
                 y += 1;
             }
         }
-        let mut y = vis_h;
-        while y < rows {
-            let mut x = 0;
-            while x < stride {
-                p[y * stride + x] = p[(vis_h - 1) * stride + x];
-                x += 1;
+        if vis_h >= 1 && vis_h < rows {
+            let (top, bottom) = p.split_at_mut(vis_h * stride);
+            let last = &top[(vis_h - 1) * stride..];
+            let mut y = 0;
+            while y < rows - vis_h {
+                bottom[y * stride..(y + 1) * stride].copy_from_slice(last);
+                y += 1;
             }
-            y += 1;
         }
-        let hs = self.h_max / c.h;
-        let vs = self.v_max / c.v;
-        if hs == 1 && vs == 1 {
-            return p;
-        }
-        let out_w = stride * hs;
-        let mut out: Vec<u16> = vec![0; out_w * rows * vs];
-        let mut o = 0;
-        let fancy = (hs == 2 && vs == 1 && vis_w > 2) || (hs == 1 && vs == 2) || (hs == 2 && vs == 2 && vis_w > 2);
-        let mut y = 0;
-        while y < rows {
-            let cur = &p[y * stride..(y + 1) * stride];
-            if !fancy {
-                let mut j = 0;
-                while j < vs {
-                    let mut x = 0;
-                    while x < out_w {
-                        out[o] = cur[x / hs];
-                        o += 1;
-                        x += 1;
-                    }
-                    j += 1;
-                }
-            } else if vs == 1 {
-                o = put_all(&mut out, o, &jpeg_math::widen(cur, 2, 1, 2));
-            } else {
-                let up_row = if y == 0 { 0 } else { y - 1 };
-                let down_row = if y + 1 >= rows { y } else { y + 1 };
-                let up = &p[up_row * stride..(up_row + 1) * stride];
-                let down = &p[down_row * stride..(down_row + 1) * stride];
-                if hs == 1 {
-                    o = put_all(&mut out, o, &jpeg_math::blend(cur, up, 1, 2));
-                    o = put_all(&mut out, o, &jpeg_math::blend(cur, down, 2, 2));
-                } else {
-                    let top = narrow(&jpeg_math::blend(cur, up, 0, 0));
-                    let bottom = narrow(&jpeg_math::blend(cur, down, 0, 0));
-                    o = put_all(&mut out, o, &jpeg_math::widen(&top, 4, 8, 7));
-                    o = put_all(&mut out, o, &jpeg_math::widen(&bottom, 4, 8, 7));
-                }
-            }
-            y += 1;
-        }
-        out
+        p
     }
 
     /// Whether the blocks of a progressive image are smoothed, as `zune-jpeg` and libjpeg do for coefficients that
@@ -1189,26 +1193,6 @@ impl<'a> JpegDecoder<'a> {
         }
     }
 
-}
-
-/// Writes `v` into `out` from `o` on, as far as it goes, and gives the position after it.
-fn put_all(out: &mut [u16], o: usize, v: &[u32]) -> usize {
-    let mut i = 0;
-    while i < v.len() && o + i < out.len() {
-        out[o + i] = v[i] as u16;
-        i += 1;
-    }
-    o + v.len()
-}
-
-fn narrow(v: &[u32]) -> Vec<u16> {
-    let mut out: Vec<u16> = vec![0; v.len()];
-    let mut i = 0;
-    while i < v.len() {
-        out[i] = v[i] as u16;
-        i += 1;
-    }
-    out
 }
 
 /// The number of correction bits that the pass of G.1.2.3 from zigzag position k takes: one for each nonzero

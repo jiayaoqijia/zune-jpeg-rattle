@@ -5,5 +5,7 @@
 -- theorems about it for other projects, and a reviewer can skip it.
 
 pub mod Pixels
+pub mod Vectors
 pub from Pixels use *
+pub from Vectors use *
 pub mod Lemmas

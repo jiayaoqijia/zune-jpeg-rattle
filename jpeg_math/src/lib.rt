@@ -3,6 +3,8 @@
 #![targets("x86_64-linux")]
 #![total]
 
+use core::simd::prelude::*;
+
 //! The arithmetic of a baseline JPEG decoder that decides its pixels: the sign of each coefficient, the canonical
 //! Huffman codes of a table, the upsampling of chroma, and YCbCr to RGB, the last two as `zune-jpeg` 0.5 computes them.
 
@@ -214,15 +216,14 @@ fn row(v: &[i32; 64], out: &mut [u8; 64], r: usize)
 pub fn ac_zero(v: &[i32; 64]) -> bool
     ensures { result ≡ specs.ac_zero v.now 63 }
 {
-    let mut zero = true;
     let mut k = 1;
     while k < 64 {
         if v[k] != 0 {
-            zero = false;
+            return false;
         }
         k += 1;
     }
-    zero
+    true
 }
 
 /// The inverse DCT of one block of dequantized coefficients in natural order, to 64 samples row after row, as
@@ -252,6 +253,134 @@ pub fn idct(v: &mut [i32; 64]) -> [u8; 64]
     row(v, &mut out, 5);
     row(v, &mut out, 6);
     row(v, &mut out, 7);
+    out
+}
+
+// ---- The same IDCT with eight lanes at once
+
+type V = Simd<i32, 8>;
+type U = Simd<u32, 8>;
+type W = Simd<u16, 8>;
+
+fn even_v(i0: V, i2: V, i4: V, i6: V, round: V) -> (V, V, V, V)
+    ensures { result ≡ specs.veven i0 i2 i4 i6 round }
+{
+    let p1 = (i2 + i6) * V::splat(4433);
+    let t2 = p1 + i6 * V::splat(-15137);
+    let t3 = p1 + i2 * V::splat(6270);
+    let t0 = (i0 + i4) * V::splat(8192);
+    let t1 = (i0 - i4) * V::splat(8192);
+    (t0 + t3 + round, t1 + t2 + round, t1 - t2 + round, t0 - t3 + round)
+}
+
+fn odd_v(t0: V, t1: V, t2: V, t3: V) -> (V, V, V, V)
+    ensures { result ≡ specs.vodd t0 t1 t2 t3 }
+{
+    let p3 = t0 + t2;
+    let p4 = t1 + t3;
+    let p1 = t0 + t3;
+    let p2 = t1 + t2;
+    let p5 = (p3 + p4) * V::splat(9633);
+    let q1 = p5 + p1 * V::splat(-7373);
+    let q2 = p5 + p2 * V::splat(-20995);
+    let q3 = p3 * V::splat(-16069);
+    let q4 = p4 * V::splat(-3196);
+    (
+        t0 * V::splat(2446) + (q1 + q3),
+        t1 * V::splat(16819) + (q2 + q4),
+        t2 * V::splat(25172) + (q2 + q3),
+        t3 * V::splat(12299) + (q1 + q4),
+    )
+}
+
+/// The eight results of a pass, from its even part `e` and odd part `o`, shifted right by `s`.
+fn join(e: (V, V, V, V), o: (V, V, V, V), s: i32) -> [[i32; 8]; 8]
+    ensures { result ≡ specs.vjoin specs.ops32 e o s }
+{
+    let s = V::splat(s);
+    [
+        ((e.0 + o.3) >> s).to_array(),
+        ((e.1 + o.2) >> s).to_array(),
+        ((e.2 + o.1) >> s).to_array(),
+        ((e.3 + o.0) >> s).to_array(),
+        ((e.3 - o.0) >> s).to_array(),
+        ((e.2 - o.1) >> s).to_array(),
+        ((e.1 - o.2) >> s).to_array(),
+        ((e.0 - o.3) >> s).to_array(),
+    ]
+}
+
+/// The first pass on all eight columns at once: vector k is row k of the result, lane p its column p.
+fn pass1(v: &[i32; 64]) -> [[i32; 8]; 8]
+    ensures { result ≡ specs.vcols v.now }
+{
+    let r0 = V::from_slice(&v[0..8]);
+    let r1 = V::from_slice(&v[8..16]);
+    let r2 = V::from_slice(&v[16..24]);
+    let r3 = V::from_slice(&v[24..32]);
+    let r4 = V::from_slice(&v[32..40]);
+    let r5 = V::from_slice(&v[40..48]);
+    let r6 = V::from_slice(&v[48..56]);
+    let r7 = V::from_slice(&v[56..64]);
+    join(even_v(r0, r2, r4, r6, V::splat(1024)), odd_v(r7, r5, r3, r1), 11)
+}
+
+/// Lane k of the result is element c of row k, so the rows become columns.
+fn lanes_of(r: &[[i32; 8]; 8], c: usize) -> V
+    requires { c < 8 }
+    ensures { result ≡ specs.lanes_at r.now c }
+{
+    V::from_array([r[0][c], r[1][c], r[2][c], r[3][c], r[4][c], r[5][c], r[6][c], r[7][c]])
+}
+
+/// The eight results of the second pass, from its even part `e` and odd part `o`, shifted right by 18, clamped to
+/// 0 ..= 255 and cast to bytes.
+fn join8(e: (V, V, V, V), o: (V, V, V, V)) -> [[u8; 8]; 8]
+    ensures { result ≡ specs.vjoin8 specs.ops32 e o }
+{
+    let s = V::splat(18);
+    let lo = V::splat(0);
+    let hi = V::splat(255);
+    [
+        ((e.0 + o.3) >> s).simd_max(lo).simd_min(hi).cast::<u8>().to_array(),
+        ((e.1 + o.2) >> s).simd_max(lo).simd_min(hi).cast::<u8>().to_array(),
+        ((e.2 + o.1) >> s).simd_max(lo).simd_min(hi).cast::<u8>().to_array(),
+        ((e.3 + o.0) >> s).simd_max(lo).simd_min(hi).cast::<u8>().to_array(),
+        ((e.3 - o.0) >> s).simd_max(lo).simd_min(hi).cast::<u8>().to_array(),
+        ((e.2 - o.1) >> s).simd_max(lo).simd_min(hi).cast::<u8>().to_array(),
+        ((e.1 - o.2) >> s).simd_max(lo).simd_min(hi).cast::<u8>().to_array(),
+        ((e.0 - o.3) >> s).simd_max(lo).simd_min(hi).cast::<u8>().to_array(),
+    ]
+}
+
+/// The second pass on all eight rows at once: vector c is column c of the result, lane r its row r, as samples.
+fn pass2(c: &[[i32; 8]; 8]) -> [[u8; 8]; 8]
+    ensures { result ≡ specs.vrows c.now }
+{
+    let e = even_v(lanes_of(c, 0), lanes_of(c, 2), lanes_of(c, 4), lanes_of(c, 6), V::splat(33685504));
+    let o = odd_v(lanes_of(c, 7), lanes_of(c, 5), lanes_of(c, 3), lanes_of(c, 1));
+    join8(e, o)
+}
+
+/// The same as `idct`, with eight lanes at once.
+pub fn idct_fast(v: &[i32; 64]) -> [u8; 64]
+    ensures { result ≡ specs.idct v.now }
+{
+    if ac_zero(v) {
+        let dc = sample(v[0].wrapping_add(4).wrapping_add(1024) >> 3);
+        return [dc; 64];
+    }
+    let y = pass2(&pass1(v));
+    let mut out = [0u8; 64];
+    let mut r = 0;
+    while r < 8 {
+        let mut c = 0;
+        while c < 8 {
+            out[8 * r + c] = y[c][r];
+            c += 1;
+        }
+        r += 1;
+    }
     out
 }
 
@@ -572,6 +701,21 @@ pub fn segment_byte(data: &[u8], pos: usize) -> (u32, usize, u32)
     (0, k - 1, data[k] as u32)
 }
 
+/// The next four bytes of the segment from `pos` at once, the first one highest, when all four are in the data and
+/// none of them is 0xFF; `None` otherwise. Each is then what `segment_byte` gives at its position.
+pub fn four_bytes(data: &[u8], pos: usize) -> Option<u32>
+    ensures { result ≡ specs.four_bytes data.now pos }
+{
+    if pos >= data.len() || data.len() - pos < 4 {
+        return None;
+    }
+    let (a, b, c, d) = (data[pos], data[pos + 1], data[pos + 2], data[pos + 3]);
+    if a == 0xFF || b == 0xFF || c == 0xFF || d == 0xFF {
+        return None;
+    }
+    Some(a as u32 * 16777216 + b as u32 * 65536 + c as u32 * 256 + d as u32)
+}
+
 // ---- Padding
 
 /// A row of `n` samples whose samples from `visible` on repeat the last visible one, as a component is padded out to
@@ -587,4 +731,173 @@ pub fn pad_row(row: &[u16], visible: usize, n: usize) -> Vec<u16>
         i += 1;
     }
     out
+}
+
+// ---- Rows written in place, for speed: the same specs as `widen`, `blend`, `ycc_to_rgb` and `pad_row`
+
+/// `widen` with `zune-jpeg`'s constants for 2 × 1 sampling, into `out`, which must be twice as long as `d`; else
+/// `out` is left as it was.
+pub fn widen2(d: &[u8], out: &mut [u8])
+    ensures {
+        out.new ≡ cond (eqb (length out.old) (2 * length d.now)) (specs.widened d.now 2 1 2 (length d.now)) out.old
+    }
+{
+    let n = d.len();
+    if out.len() / 2 != n || out.len() % 2 != 0 {
+        return;
+    }
+    let mut k = 0;
+    while k < n {
+        let c = 3 * d[k] as u32;
+        let left = d[if k > 0 { k - 1 } else { 0 }] as u32;
+        let right = d[if k + 1 < n { k + 1 } else { n - 1 }] as u32;
+        out[2 * k] = ((c + left + 1) >> 2) as u8;
+        out[2 * k + 1] = ((c + right + 2) >> 2) as u8;
+        k += 1;
+    }
+}
+
+/// `blend` with `zune-jpeg`'s constants for 1 × 2 sampling, rounding by 1 towards the row above and by 2 towards the
+/// one below, into `out`; all three rows must be as long, else `out` is left as it was.
+pub fn blend2(d: &[u8], near: &[u8], down: bool, out: &mut [u8])
+    ensures {
+        out.new ≡ cond (eqb (length out.old) (length d.now) && eqb (length near.now) (length d.now))
+            (specs.blended d.now near.now (cond down 2 1) 2 (length d.now)) out.old
+    }
+{
+    let n = d.len();
+    if out.len() != n || near.len() != n {
+        return;
+    }
+    let round: u32 = if down { 2 } else { 1 };
+    let mut k = 0;
+    while k < n {
+        out[k] = ((3 * d[k] as u32 + near[k] as u32 + round) >> 2) as u8;
+        k += 1;
+    }
+}
+
+/// Three times eight samples of `d` from `p` on, plus those of `near`, as eight lanes of 16 bits.
+fn taps(d: &[u8], near: &[u8], p: usize) -> W
+    requires in_d { p + 8 ≤ length d.now }
+    requires in_near { p + 8 ≤ length near.now }
+    ensures { (i : ℕ) → i < 8 → specs.at result i ≡ specs.tap d.now near.now (p + i) }
+{
+    let a: W = Simd::<u8, 8>::from_slice(&d[p..p + 8]).cast();
+    let b: W = Simd::<u8, 8>::from_slice(&near[p..p + 8]).cast();
+    W::splat(3) * a + b
+}
+
+/// The 16 outputs of `hv_row` for samples k to k + 7, as two vectors: the even outputs, then the odd ones.
+fn hv8(d: &[u8], near: &[u8], k: usize) -> ([u16; 8], [u16; 8])
+    requires { 1 ≤ k }
+    requires { k + 9 ≤ length d.now }
+    requires { k + 9 ≤ length near.now }
+    ensures even {
+        (i : ℕ) → i < 8 → specs.at result.0 i
+          ≡ (3 * specs.tap d.now near.now (k + i) + specs.tap d.now near.now (k + i - 1) + 8) / 16
+    }
+    ensures odd {
+        (i : ℕ) → i < 8 → specs.at result.1 i
+          ≡ (3 * specs.tap d.now near.now (k + i) + specs.tap d.now near.now (k + i + 1) + 7) / 16
+    }
+{
+    let c = W::splat(3) * taps(d, near, k);
+    let even = ((c + taps(d, near, k - 1) + W::splat(8)) >> W::splat(4)).to_array();
+    let odd = ((c + taps(d, near, k + 1) + W::splat(7)) >> W::splat(4)).to_array();
+    (even, odd)
+}
+
+/// Both at once, for 2 × 2 sampling: the row blended with `near` unrounded, then widened with `zune-jpeg`'s
+/// constants, into `out`, which must be twice as long as `d`, and `near` as long as `d`; else `out` is left as it was.
+pub fn hv_row(d: &[u8], near: &[u8], out: &mut [u8])
+    ensures {
+        out.new ≡ cond (eqb (length out.old) (2 * length d.now) && eqb (length near.now) (length d.now))
+            (specs.widened (specs.blended d.now near.now 0 0 (length d.now)) 4 8 7 (length d.now)) out.old
+    }
+{
+    let n = d.len();
+    if out.len() / 2 != n || out.len() % 2 != 0 || near.len() != n {
+        return;
+    }
+    let mut k = 0;
+    while k < n {
+        if k >= 1 && k + 9 <= n {
+            let h = hv8(d, near, k);
+            let mut j = 0;
+            while j < 8 {
+                out[2 * (k + j)] = h.0[j] as u8;
+                out[2 * (k + j) + 1] = h.1[j] as u8;
+                j += 1;
+            }
+            k += 8;
+        } else {
+            let l = if k > 0 { k - 1 } else { 0 };
+            let r = if k + 1 < n { k + 1 } else { n - 1 };
+            let c = 3 * d[k] as u32 + near[k] as u32;
+            let left = 3 * d[l] as u32 + near[l] as u32;
+            let right = 3 * d[r] as u32 + near[r] as u32;
+            out[2 * k] = ((3 * c + left + 8) >> 4) as u8;
+            out[2 * k + 1] = ((3 * c + right + 7) >> 4) as u8;
+            k += 1;
+        }
+    }
+}
+
+/// A row of YCbCr as RGB, three bytes a pixel, into `out`; `cb` and `cr` must be as long as `y` and `out` three
+/// times as long, else `out` is left as it was.
+pub fn rgb_row(y: &[u8], cb: &[u8], cr: &[u8], out: &mut [u8])
+    ensures {
+        out.new ≡ cond (eqb (length out.old) (3 * length y.now) && eqb (length cb.now) (length y.now)
+                && eqb (length cr.now) (length y.now))
+            (specs.rgb_of y.now cb.now cr.now (length y.now)) out.old
+    }
+{
+    let n = y.len();
+    if out.len() / 3 != n || out.len() % 3 != 0 || cb.len() != n || cr.len() != n {
+        return;
+    }
+    let mut i = 0;
+    while i < n {
+        let p = ycc_to_rgb(y[i], cb[i], cr[i]);
+        out[3 * i] = p.0;
+        out[3 * i + 1] = p.1;
+        out[3 * i + 2] = p.2;
+        i += 1;
+    }
+}
+
+/// A row of gray as RGB, its byte three times, into `out`, which must be three times as long as `y`; else `out` is
+/// left as it was.
+pub fn gray_row(y: &[u8], out: &mut [u8])
+    ensures { out.new ≡ cond (eqb (length out.old) (3 * length y.now)) (specs.gray_of y.now (length y.now)) out.old }
+{
+    let n = y.len();
+    if out.len() / 3 != n || out.len() % 3 != 0 {
+        return;
+    }
+    let mut i = 0;
+    while i < n {
+        let v = y[i];
+        out[3 * i] = v;
+        out[3 * i + 1] = v;
+        out[3 * i + 2] = v;
+        i += 1;
+    }
+}
+
+/// `pad_row` in place: the samples of `row` from `visible` on become the last visible one.
+pub fn pad_row8(row: &mut [u8], visible: usize)
+    ensures { row.new ≡ specs.padded row.old visible (length row.old) }
+{
+    let n = row.len();
+    if visible >= n {
+        return;
+    }
+    let last = row[if visible > 0 { visible - 1 } else { 0 }];
+    let mut i = visible;
+    while i < n {
+        row[i] = last;
+        i += 1;
+    }
 }

@@ -45,6 +45,13 @@ impl<'a> BitReader<'a> {
 
     /// At least 57 bits in the buffer.
     fn fill(&mut self) {
+        if self.marker.is_none() && self.nbits <= 32 {
+            if let Some(v) = jpeg_math::four_bytes(self.data, self.pos) {
+                self.buffer |= (v as u64) << (32 - self.nbits);
+                self.nbits += 32;
+                self.pos += 4;
+            }
+        }
         while self.nbits <= 56 {
             let b = self.next_byte();
             self.buffer |= b << (56 - self.nbits);
