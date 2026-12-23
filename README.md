@@ -55,7 +55,10 @@
 > 4,712 undamaged ones decode to the same pixels. 781,709 damaged streams gave no panic and no endless loop.
 > **Missing:** lossless and arithmetic-coded images, 12-bit samples, CMYK and YCCK, and outputs other than RGB and
 > gray. The [whole list](#what-is-missing) is below.
-> **Limits:** at most 16384 × 16384 pixels and 100 scans, and it is 1.4 to 3 times slower than the crate.
+> **Limits:** at most 16384 × 16384 pixels and 100 scans, and it is 1.4 to 3 times slower than the crate. Time and
+> memory follow the image's size, not the file's: a 140-byte file can ask for 16384 × 16384 pixels, which take 1.4 s
+> and 1 GB, and a 1,130-byte progressive one with 100 empty scans takes 21 s and 1.5 GB (the crate 1.8 s). Check
+> `width` and `height` from the header before you decode a file from a stranger. [Growth](#growth) has the table.
 
 JPEG keeps a photograph as 8 × 8 blocks of frequencies, quantized and Huffman coded, with the color often kept at half
 the size of the brightness. A progressive file sends those frequencies in several scans, the low ones first and the
@@ -419,6 +422,34 @@ what the scalar specs give. Each block's samples go straight into a plane of byt
 and converted on its own, in slices sized once. Of the 2.4 ms, reading the scans with their IDCT takes about two
 thirds and the upsampling and conversion to RGB the rest. `bazel-bin/bench/bench DIR` and `cargo run --release --
 DIR` in `bench/rust` run the two programs; the second writes the images first.
+
+### Growth
+
+The work of a decode grows with the pixels and the scans, and much less with the file. Gray images, one component,
+every block zero, on one x86-64 Linux machine; port, then `zune-jpeg` 0.5.17 under Rust 1.97 with LTO:
+
+| File | Bytes | Time | Peak memory |
+|:--|--:|--:|--:|
+| 2048 × 2048, no restarts | 16,524 | 18.7 / 17.9 ms | 17 / 15 MB |
+| the same, a restart every 64 blocks | 18,576 | 19.2 / 18.2 ms | 17 / 15 MB |
+| the same, every 8 blocks | 32,912 | 18.9 / 19.3 ms | 17 / 15 MB |
+| the same, every block | 196,752 | 19.8 / 23.7 ms | 17 / 15 MB |
+| 1024 × 1024 progressive, 2 scans | 4,246 | 6.8 / 7.3 ms | 6 / 7 MB |
+| the same, 10 scans | 20,710 | 11.5 / 9.8 ms | 6 / 7 MB |
+| the same, 50 scans | 103,030 | 34 / 24 ms | 6 / 7 MB |
+| the same, 100 scans | 205,930 | 63 / 42 ms | 7 / 7 MB |
+| 1024 × 1024, no scan data | 140 | 4.6 / 2.9 ms | 4 / 5 MB |
+| 4096 × 4096, no scan data | 140 | 73 / 45 ms | 66 / 52 MB |
+| 16384 × 16384, no scan data | 140 | 1.37 / 0.81 s | 1,049 / 789 MB |
+| 1024 × 1024 progressive, 100 scans without data | 1,130 | 86 / 7.5 ms | 6 / 7 MB |
+| 4096 × 4096, the same | 1,130 | 1.25 / 0.11 s | 99 / 84 MB |
+| 16384 × 16384, the same | 1,130 | 20.6 / 1.8 s | 1,573 / 1,313 MB |
+
+Restarts cost little: one in every block, which makes the file 12 times longer, adds 6 % to the time. Each scan of a
+progressive image costs about 0.6 ms a megapixel here and 0.35 ms in the crate. A scan without data is where the port
+is slowest, about 11 times slower than the crate; why has not been looked into. The work isn't bounded by the file's
+length: a decoder makes the whole image that the header asks for, however little data follows. Check the size in the
+header first.
 
 ## FAQ
 
