@@ -1,0 +1,15 @@
+[package]
+name = "bench"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-only"
+publish = false
+
+[dependencies]
+zune-jpeg = "=0.5.17"
+zune-core = "0.5"
+jpeg-encoder = "0.7"
+
+[profile.release]
+lto = true
+codegen-units = 1

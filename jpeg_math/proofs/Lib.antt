@@ -1,0 +1,275 @@
+-- Copyright 2026 The zune-jpeg-rattle Authors
+-- SPDX-License-Identifier: GPL-3.0-only
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, List, [], cond, eqb, false, leb, length, ltb, min, true, ℕ, ◌%◌, ◌&&◌, ◌*◌, ◌+◌, ◌++◌, ◌-◌, ◌/◌, ◌<◌,
+    ◌≡◌, ◌≤◌, ◌^◌, ◌||◌, ◌∷◌, ◌⊎◌, inl, inr, refl
+from Rattle.core.specs.Lemmas.Auto use auto, with_elements, with_lists, with_powers
+from Rattle.jpeg_math.crate.needs use
+    canonical-returns-then-code-pow2-goal, decode-returns-then-e-ne0-goal, run_pass-returns-goal
+from Rattle.jpeg_math.specs.Pixels use
+    ac_fold, ac_step, ati, at, blended, codes, corrected, decode, dequantized, first, is_zero, lookup, pass, run,
+    padded, valid, valptr, widened, wm, zz
+from Rattle.jpeg_math.specs.Pixels use
+    ac_zero as zero_upto, refine_rest as rest_of, search as search_from, skip_fill as skip_from
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_back, at_front
+from RattleGenerated.Prelude use Option, Some, ℤ, pos
+from native.List use elements, get_elem?, get_or, lengths, set
+from native.Nat use div-div-eq-div-mul, mul-div_cancel, pow-add, pow-le-pow_right
+from std.List use append-nil, append_assoc
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- Each spec built by recursion on a count, one step on, with the step written `n + 1`.
+pub run-next : (c n : ℕ) → run c (n + 1) ≡ run c n ++ [ c + n ]
+run-next c n = let e : n + 1 ≡ suc n = omega in ap (λ k. run c k) e
+
+pub first-next : (counts : List ℕ) (l : ℕ) → first counts (l + 1) ≡ (first counts l + at counts l) * 2
+first-next counts l = let e : l + 1 ≡ suc l = omega in ap (λ k. first counts k) e
+
+pub codes-next : (counts : List ℕ) (l : ℕ)
+    → codes counts (l + 1) ≡ codes counts l ++ run (first counts l) (at counts l)
+codes-next counts l = let e : l + 1 ≡ suc l = omega in ap (λ k. codes counts k) e
+
+pub valid-next : (counts : List ℕ) (l : ℕ)
+    → valid counts (l + 1)
+      ≡ (valid counts l && (eqb (at counts l) 0 || ltb (first counts l + at counts l) (2 ^ (l + 1))))
+valid-next counts l = let e : l + 1 ≡ suc l = omega in ap (λ k. valid counts k) e
+
+pub widened-next : (d : List ℕ) (s e o k : ℕ)
+    → widened d s e o (k + 1)
+      ≡ widened d s e o k
+        ++ [ (3 * at d k + at d (k - 1) + e) / 2 ^ s, (3 * at d k + at d (min (k + 1) (length d - 1)) + o) / 2 ^ s ]
+widened-next d s e o k = let q : k + 1 ≡ suc k = omega in ap (λ j. widened d s e o j) q
+
+pub blended-next : (d n : List ℕ) (r s k : ℕ)
+    → blended d n r s (k + 1) ≡ blended d n r s k ++ [ (3 * at d k + at n k + r) / 2 ^ s ]
+blended-next d n r s k = let q : k + 1 ≡ suc k = omega in ap (λ j. blended d n r s j) q
+
+-- A table that fails at one length fails at every later one.
+pub valid-stays : (counts : List ℕ) (m k : ℕ) → valid counts m ≡ false → m ≤ k → valid counts k ≡ false
+valid-stays counts m zero bad le = let z : m ≡ zero = omega in cc (bad, ap (valid counts) z)
+valid-stays counts m (suc k) bad le =
+    let cases : (m ≤ k) ⊎ (m ≡ suc k) = omega in
+    elim cases [
+      inl below ↦ rw (valid-stays counts m k bad below) refl
+    | inr same ↦ sym (ap (valid counts) same) ∙ bad
+    ]
+
+-- ---- The IDCT, the coefficients and successive approximation
+
+pub zero_upto-at : (v : List ℤ) (k : ℕ) → 1 ≤ k → zero_upto v k ≡ (zero_upto v (k - 1) && is_zero (ati v k))
+zero_upto-at v zero h = absurd omega
+zero_upto-at v (suc m) h = let q0 : suc m - 1 ≡ m = omega in rw q0 refl
+
+pub dequantized-next : (b q : List ℤ) (n : ℕ)
+    → dequantized b q (n + 1) ≡ set (dequantized b q n) n (wm (ati b n) (ati q n))
+dequantized-next b q n = let q0 : n + 1 ≡ suc n = omega in ap (λ j. dequantized b q j) q0
+
+pub ac_fold-next : (b : List ℤ) (k e al : ℕ) (rs vs : List ℕ) (n : ℕ)
+    → ac_fold b k e al rs vs (n + 1) ≡ ac_step (ac_fold b k e al rs vs n) (min e 63) al (at rs n) (at vs n)
+ac_fold-next b k e al rs vs n = let q0 : n + 1 ≡ suc n = omega in ap (λ j. ac_fold b k e al rs vs j) q0
+
+pub pass-pos : (b : List ℤ) (k e r al : ℕ) (bits : List ℕ) (j f : ℕ) → 0 < f
+    → pass b k e r al bits j f
+      ≡ (let c = ati b (zz k) in
+         cond (is_zero c)
+             (cond (eqb r 0 || eqb k e) (b, k, j) (pass b (k + 1) e (r - 1) al bits j (f - 1)))
+             (let b2 = set b (zz k) (corrected c al (at bits j)) in
+              cond (eqb k e) (b2, k, j + 1) (pass b2 (k + 1) e r al bits (j + 1) (f - 1))))
+unfolding pass
+pass-pos b k e r al bits j zero h = absurd omega
+pass-pos b k e r al bits j (suc f) h = let q0 : suc f - 1 ≡ f = omega in rw q0 refl
+
+pub rest_of-pos : (b : List ℤ) (k e al : ℕ) (bits : List ℕ) (j f : ℕ) → 0 < f
+    → rest_of b k e al bits j f
+      ≡ cond (ltb e k) (b, j)
+          (let c = ati b (zz k) in
+           cond (is_zero c) (rest_of b (k + 1) e al bits j (f - 1))
+               (rest_of (set b (zz k) (corrected c al (at bits j))) (k + 1) e al bits (j + 1) (f - 1)))
+unfolding rest_of
+rest_of-pos b k e al bits j zero h = absurd omega
+rest_of-pos b k e al bits j (suc f) h = let q0 : suc f - 1 ≡ f = omega in rw q0 refl
+
+-- What a read in bounds gave.
+pub read-ati : (xs : List ℤ) (i : ℕ) (v : ℤ) → get_elem? xs i ≡ Some v → ati xs i ≡ v
+unfolding get_elem? get_or
+read-ati [] i v h = cc h
+read-ati (x ∷ xs) zero v h = cc h
+read-ati (x ∷ xs) (suc i) v h = read-ati xs i v h
+
+pub pass-zero : (b : List ℤ) (k e r al : ℕ) (bits : List ℕ) (j : ℕ) → pass b k e r al bits j 0 ≡ (b, k, j)
+unfolding pass
+pass-zero b k e r al bits j = refl
+
+pub rest_of-zero : (b : List ℤ) (k e al : ℕ) (bits : List ℕ) (j : ℕ) → rest_of b k e al bits j 0 ≡ (b, j)
+unfolding rest_of
+rest_of-zero b k e al bits j = refl
+
+pub rest_of-done : (b : List ℤ) (k e al : ℕ) (bits : List ℕ) (j f : ℕ) → ltb e k ≡ true
+    → rest_of b k e al bits j f ≡ (b, j)
+unfolding rest_of
+rest_of-done b k e al bits j zero h = refl
+rest_of-done b k e al bits j (suc f) h = rw h refl
+
+-- ---- The bytes of a segment, and padding
+
+pub skip_from-pos : (d : List ℕ) (i n : ℕ) → 0 < n
+    → skip_from d i n ≡ cond (ltb i (length d) && eqb (at d i) 255) (skip_from d (i + 1) (n - 1)) i
+unfolding skip_from
+skip_from-pos d i zero h = absurd omega
+skip_from-pos d i (suc n) h = let q0 : suc n - 1 ≡ n = omega in rw q0 refl
+
+pub skip_from-stop : (d : List ℕ) (i n : ℕ) → (ltb i (length d) && eqb (at d i) 255) ≡ false → skip_from d i n ≡ i
+unfolding skip_from
+skip_from-stop d i zero h = refl
+skip_from-stop d i (suc n) h = rw h refl
+
+pub padded-next : (r : List ℕ) (v n : ℕ) → padded r v (n + 1) ≡ padded r v n ++ [ cond (ltb n v) (at r n) (at r (v - 1)) ]
+padded-next r v n = let q0 : n + 1 ≡ suc n = omega in ap (λ j. padded r v j) q0
+
+-- ---- Huffman decoding
+
+pub search-zero : (c v : List ℕ) (b f : ℕ) → search_from c v b f 0 ≡ 0
+unfolding search_from
+search-zero c v b f = refl
+
+pub pow2-le16 : (l : ℕ) → l ≤ 16 → 2 ^ l ≤ 65536
+pow2-le16 l h = pow-le-pow_right {n = 2} omega {i = l} {j = 16} h
+
+pub search-pos : (c v : List ℕ) (b from n : ℕ) → 0 < n
+    → search_from c v b from n
+      ≡ (let l = from + 1 in
+         let x = b / 2 ^ (16 - l) in
+         let m = first c from in
+         cond (leb m x && ltb x (m + at c from))
+             (l * 256 + at v (valptr c from + (x - m)))
+             (search_from c v b l (n - 1)))
+unfolding search_from
+search-pos c v b from zero h = absurd omega
+search-pos c v b from (suc n) h = let q0 : suc n - 1 ≡ n = omega in rw q0 refl
+
+pub lookup-next : (c v : List ℕ) (p : ℕ) → lookup c v (p + 1) ≡ lookup c v p ++ [ search_from c v (p * 128) 0 9 ]
+lookup-next c v p = let q0 : p + 1 ≡ suc p = omega in ap (λ j. lookup c v j) q0
+
+pub lookup-length : (c v : List ℕ) (n : ℕ) → length (lookup c v n) ≡ n
+lookup-length c v zero = refl
+lookup-length c v (suc n) = grind (lookup-length c v n, lengths)
+
+pub lookup-at : (c v : List ℕ) (n i : ℕ) → i < n → get_elem? (lookup c v n) i ≡ Some (search_from c v (i * 128) 0 9)
+lookup-at c v zero i h = absurd omega
+lookup-at c v (suc n) i h =
+    let len = lookup-length c v n in
+    let cases : (i < n) ⊎ (i ≡ n) = omega in
+    elim cases [
+      inl lt ↦ at_front (lookup c v n) [ search_from c v (n * 128) 0 9 ] i (omega (len, lt)) ∙ lookup-at c v n i lt
+    | inr same ↦
+        at_back (lookup c v n) [ search_from c v (n * 128) 0 9 ] i 0 (omega (len, same))
+        ∙ ap (λ x. Some (search_from c v (x * 128) 0 9)) (sym same)
+    ]
+
+-- The first 9 of 16 bits are all that a length of up to 9 looks at.
+pub div-trunc : (b m : ℕ) → 7 ≤ m → b / 128 * 128 / 2 ^ m ≡ b / 2 ^ m
+div-trunc b m h =
+    let t = m - 7 in
+    let split : 2 ^ m ≡ 128 * 2 ^ t = let q0 : m ≡ 7 + t = omega in ap (λ x. 2 ^ x) q0 ∙ pow-add 2 7 t in
+    let lhs : b / 128 * 128 / (128 * 2 ^ t) ≡ b / 128 / 2 ^ t =
+        sym (div-div-eq-div-mul (b / 128 * 128) 128 (2 ^ t))
+        ∙ ap (λ x. x / 2 ^ t) (mul-div_cancel (b / 128) {n = 128} omega) in
+    let rhs : b / (128 * 2 ^ t) ≡ b / 128 / 2 ^ t = sym (div-div-eq-div-mul b 128 (2 ^ t)) in
+    rw split (lhs ∙ sym rhs)
+
+pub search-prefix : (c v : List ℕ) (b from n : ℕ) → from + n ≤ 9
+    → search_from c v (b / 128 * 128) from n ≡ search_from c v b from n
+unfolding search_from
+search-prefix c v b from zero h = refl
+search-prefix c v b from (suc n) h =
+    rw (div-trunc b (16 - (from + 1)) (omega), search-prefix c v b (from + 1) n (omega)) refl
+
+-- DECODE over n + m lengths is DECODE over the first m, or, when they give nothing, over the n after them.
+pub search-split : (c v : List ℕ) (b f n m : ℕ)
+    → search_from c v b f (n + m)
+      ≡ cond (eqb (search_from c v b f m) 0) (search_from c v b (f + m) n) (search_from c v b f m)
+unfolding search_from
+search-split c v b f n zero = let e1 : n + zero ≡ n = omega in let e2 : f + zero ≡ f = omega in rw (e1, e2) refl
+search-split c v b f n (suc m) =
+    let e1 : n + suc m ≡ suc (n + m) = omega in
+    let e3 : f + suc m ≡ f + 1 + m = omega in
+    rw (e1, e3) (grind (search-split c v b (f + 1) n m))
+
+pub ruleset default_tactic =
+    (auto, with_elements, with_lists, with_powers, elements, lengths, append-nil, append_assoc, run-next, first-next,
+     codes-next, valid-next, widened-next, blended-next, valid-stays, zero_upto-at, dequantized-next, ac_fold-next,
+     pass-pos, rest_of-pos, search-pos, lookup-next, lookup-length, pow2-le16, pass-zero, rest_of-zero,
+     rest_of-done, search-zero, skip_from-pos, skip_from-stop, padded-next)
+
+pub canonical-returns-then-code-pow2 {𝓁} : canonical-returns-then-code-pow2-goal {𝓁}
+canonical-returns-then-code-pow2 known =
+    let inv = known.loop-l.invariant in
+    let l = known.loop-l.l in
+    let cs = known.args.counts.now in
+    let item : at cs l ≡ known.n.result = grind (with_elements, elements, known.element-counts.is, known.n.is) in
+    let p : known.pow2.result ≡ 2 ^ (l + 1) = known.pow2.ensures.value in
+    let nz = known.if-n-ne0.is in
+    let lt : l < length cs = grind (known.loop-l-test.is, known.len-2.ensures.value) in
+    let over : ltb (first cs l + at cs l) (2 ^ (l + 1)) ≡ false = grind (inv.3, item, p, known.if-code-pow2.is) in
+    let nonzero : eqb (at cs l) 0 ≡ false = grind (item, nz) in
+    let bad : valid cs (l + 1) ≡ false = grind (valid-next cs l, over, nonzero) in
+    let worse : valid cs (length cs) ≡ false = valid-stays cs (l + 1) (length cs) bad (omega lt) in
+    grind (worse)
+
+-- A code of up to 9 bits found in the table is what DECODE gives for all 16 bits.
+pub decode-returns-then-e-ne0 {𝓁} : decode-returns-then-e-ne0-goal {𝓁}
+decode-returns-then-e-ne0 known = λ h.
+    let c = known.args.counts.now in
+    let v = known.args.values.now in
+    let b = known.b.result in
+    let i = known.i.result in
+    let e = known.element-lookup.value in
+    let small : b < 65536 = grind (known.b.is) in
+    let ib : i < 512 = grind (known.i.is, small) in
+    let at1 : get_elem? (lookup c v 512) i ≡ Some e = subst (λ l. get_elem? l i ≡ Some e) h known.element-lookup.is in
+    let at2 = lookup-at c v 512 i ib in
+    let ev : e ≡ search_from c v (i * 128) 0 9 = cc (at1, at2) in
+    let ii : i * 128 ≡ b / 128 * 128 = ap (λ x. x * 128) known.i.is in
+    let pre = search-prefix c v b 0 9 omega in
+    let short : e ≡ search_from c v b 0 9 = ev ∙ ap (λ x. search_from c v x 0 9) ii ∙ pre in
+    let split = search-split c v b 0 7 9 in
+    grind (split, short, known.if-e-ne0.is, known.b.is)
+
+-- The pass ends where the spec's ends: at a zero after r of them, at e, or when the fuel is gone.
+pub run_pass-returns {𝓁} : run_pass-returns-goal {𝓁}
+run_pass-returns known =
+    let inv = known.loop-f.invariant in
+    let b = known.loop-f.block in
+    let k = known.loop-f.k in
+    let r = known.loop-f.r in
+    let j = known.loop-f.used in
+    let f = known.loop-f.f in
+    let e = known.args.e in
+    let a = known.args.a in
+    let bits = known.args.bits.now in
+    elim known.after-loop-f.branch [
+      inl way ↦
+        let step = pass-pos b k e r a bits j f way.loop-f-test.is in
+        let cv = read-ati b way.zz-p.result way.element-block.value way.element-block.is in
+        let stop : (eqb r 0 || eqb k e) ≡ true =
+            elim way.after-if-r-eq0-then-c-eq0.branch [
+              inl w ↦ grind (w.if-r-eq0.is)
+            | inr w ↦ grind (w.if-k-e.is)
+            ] in
+        grind (inv.2, step, cv, way.zz-p.ensures.value, way.if-c-eq0.is, stop, way.block-is, way.used-is)
+    | inr rest ↦
+        elim rest [
+          inl way ↦
+            let step = pass-pos b k e r a bits j f way.loop-f-test.is in
+            let cv = read-ati b way.zz-p.result way.element-block.value way.element-block.is in
+            grind (inv.2, step, cv, way.zz-p.ensures.value, way.if-c-eq0.is, way.corrected-block.ensures.value,
+                   way.get8.ensures.value, way.used.is, way.if-k-e-else-c-eq0.is, way.block-is, way.used-is)
+        | inr way ↦
+            let f0 : f ≡ 0 = omega (way.loop-f-test.is) in
+            grind (inv.2, pass-zero b k e r a bits j, f0, way.block-is, way.used-is)
+        ]
+    ]

@@ -1,0 +1,590 @@
+// Copyright 2026 The zune-jpeg-rattle Authors
+// SPDX-License-Identifier: GPL-3.0-only
+#![targets("x86_64-linux")]
+#![total]
+
+//! The arithmetic of a baseline JPEG decoder that decides its pixels: the sign of each coefficient, the canonical
+//! Huffman codes of a table, the upsampling of chroma, and YCbCr to RGB, the last two as `zune-jpeg` 0.5 computes them.
+
+/// Sample `i` of `d`, or 0 past its end.
+fn get(d: &[u16], i: usize) -> u32
+    ensures { result ≡ specs.at d.now i }
+{
+    if i < d.len() {
+        d[i] as u32
+    } else {
+        0
+    }
+}
+
+/// 2 ^ k, for k up to 31.
+fn pow2(k: u32) -> u32
+    requires { k ≤ 31 }
+    ensures { result ≡ 2 ^ k }
+{
+    1u32 << k
+}
+
+/// A coefficient's value from its `s` extra bits read as `v` (EXTEND in F.2.2.1). 0 for no bits or more than 16.
+pub fn extend(v: u16, s: u8) -> i32
+    ensures { result ≡ specs.extend v s }
+{
+    if s == 0 || s > 16 {
+        return 0;
+    }
+    let half = pow2(s as u32 - 1);
+    if (v as u32) < half {
+        v as i32 - (pow2(s as u32) as i32 - 1)
+    } else {
+        v as i32
+    }
+}
+
+/// The canonical codes of a Huffman table, one for each symbol in order, from the number of codes of each length 1
+/// to 16 (C.2). `None` for more than 16 lengths, or when a length's codes reach the code of all ones, which T.81
+/// forbids.
+pub fn canonical(counts: &[u8]) -> Option<Vec<u32>>
+    ensures {
+        result ≡ cond (leb (length counts.now) 16 && specs.valid counts.now (length counts.now))
+            (Some (specs.codes counts.now (length counts.now))) None
+    }
+{
+    if counts.len() > 16 {
+        return None;
+    }
+    let mut out: Vec<u32> = Vec::new();
+    let mut code: u32 = 0;
+    let mut l = 0;
+    while l < counts.len() {
+        let n = counts[l] as u32;
+        if n != 0 && code + n >= pow2(l as u32 + 1) {
+            return None;
+        }
+        let mut j = 0;
+        while j < n {
+            out.push(code + j);
+            j += 1;
+        }
+        code = (code + n) * 2;
+        l += 1;
+    }
+    Some(out)
+}
+
+/// A row upsampled to twice its width: sample 2k is `(3 d[k] + d[k - 1] + even) >> shift` and sample 2k + 1 is
+/// `(3 d[k] + d[k + 1] + odd) >> shift`, where each edge sample is its own neighbour.
+pub fn widen(d: &[u16], shift: u8, even: u16, odd: u16) -> Vec<u32>
+    ensures { result ≡ specs.widened d.now (min shift 31) even odd (length d.now) }
+{
+    let s = if shift > 31 { 31 } else { shift as u32 };
+    let mut out: Vec<u32> = Vec::new();
+    let mut k = 0;
+    while k < d.len() {
+        let c = 3 * get(d, k);
+        let left = get(d, if k > 0 { k - 1 } else { 0 });
+        let right = get(d, if k + 1 < d.len() { k + 1 } else { d.len() - 1 });
+        out.push((c + left + even as u32) >> s);
+        out.push((c + right + odd as u32) >> s);
+        k += 1;
+    }
+    out
+}
+
+/// A row upsampled between two rows: `(3 d[k] + near[k] + round) >> shift`.
+pub fn blend(d: &[u16], near: &[u16], round: u16, shift: u8) -> Vec<u32>
+    ensures { result ≡ specs.blended d.now near.now round (min shift 31) (length d.now) }
+{
+    let s = if shift > 31 { 31 } else { shift as u32 };
+    let mut out: Vec<u32> = Vec::new();
+    let mut k = 0;
+    while k < d.len() {
+        out.push((3 * get(d, k) + get(near, k) + round as u32) >> s);
+        k += 1;
+    }
+    out
+}
+
+/// One pixel of YCbCr as RGB, as `zune-jpeg` converts it.
+pub fn ycc_to_rgb(y: u8, cb: u8, cr: u8) -> (u8, u8, u8)
+    ensures { (result.0 ≡ specs.red y cr) × (result.1 ≡ specs.green y cb cr) × (result.2 ≡ specs.blue y cb) }
+{
+    let y = y as u32;
+    let cb = cb as u32;
+    let cr = cr as u32;
+    let r = y + cr + (26345 * cr + 68480) / 65536;
+    let r = if r > 180 { r - 180 } else { 0 };
+    let q = (23401 * cr + 11277 * cb + 34047) / 32768;
+    let g = if y + 136 > q { y + 136 - q } else { 0 };
+    let b = y + cb + (25297 * cb + 22400) / 32768;
+    let b = if b > 227 { b - 227 } else { 0 };
+    (
+        if r > 255 { 255 } else { r as u8 },
+        if g > 255 { 255 } else { g as u8 },
+        if b > 255 { 255 } else { b as u8 },
+    )
+}
+
+// ---- Signed helpers
+
+/// The value of the 16 bits of `x` as a sample, clamped to 0 ..= 255.
+fn sample(x: i32) -> u8
+    ensures { result ≡ specs.sample x }
+{
+    if x < 0 {
+        0
+    } else if x > 255 {
+        255
+    } else {
+        x as u8
+    }
+}
+
+// ---- The inverse DCT, as `zune-jpeg`'s scalar `idct_int` computes it
+
+fn even(i0: i32, i2: i32, i4: i32, i6: i32, round: i32) -> (i32, i32, i32, i32)
+    ensures { result ≡ specs.even i0 i2 i4 i6 round }
+{
+    let p1 = i2.wrapping_add(i6).wrapping_mul(4433);
+    let t2 = p1.wrapping_add(i6.wrapping_mul(-15137));
+    let t3 = p1.wrapping_add(i2.wrapping_mul(6270));
+    let t0 = i0.wrapping_add(i4).wrapping_mul(8192);
+    let t1 = i0.wrapping_sub(i4).wrapping_mul(8192);
+    (
+        t0.wrapping_add(t3).wrapping_add(round),
+        t1.wrapping_add(t2).wrapping_add(round),
+        t1.wrapping_sub(t2).wrapping_add(round),
+        t0.wrapping_sub(t3).wrapping_add(round),
+    )
+}
+
+fn odd(t0: i32, t1: i32, t2: i32, t3: i32) -> (i32, i32, i32, i32)
+    ensures { result ≡ specs.odd t0 t1 t2 t3 }
+{
+    let p3 = t0.wrapping_add(t2);
+    let p4 = t1.wrapping_add(t3);
+    let p1 = t0.wrapping_add(t3);
+    let p2 = t1.wrapping_add(t2);
+    let p5 = p3.wrapping_add(p4).wrapping_mul(9633);
+    let q1 = p5.wrapping_add(p1.wrapping_mul(-7373));
+    let q2 = p5.wrapping_add(p2.wrapping_mul(-20995));
+    let q3 = p3.wrapping_mul(-16069);
+    let q4 = p4.wrapping_mul(-3196);
+    (
+        t0.wrapping_mul(2446).wrapping_add(q1.wrapping_add(q3)),
+        t1.wrapping_mul(16819).wrapping_add(q2.wrapping_add(q4)),
+        t2.wrapping_mul(25172).wrapping_add(q2.wrapping_add(q3)),
+        t3.wrapping_mul(12299).wrapping_add(q1.wrapping_add(q4)),
+    )
+}
+
+fn column(v: &mut [i32; 64], p: usize)
+    requires { p < 8 }
+    ensures { v.new ≡ specs.column v.old p }
+{
+    let e = even(v[p], v[p + 16], v[p + 32], v[p + 48], 1024);
+    let o = odd(v[p + 56], v[p + 40], v[p + 24], v[p + 8]);
+    v[p] = e.0.wrapping_add(o.3) >> 11;
+    v[p + 8] = e.1.wrapping_add(o.2) >> 11;
+    v[p + 16] = e.2.wrapping_add(o.1) >> 11;
+    v[p + 24] = e.3.wrapping_add(o.0) >> 11;
+    v[p + 32] = e.3.wrapping_sub(o.0) >> 11;
+    v[p + 40] = e.2.wrapping_sub(o.1) >> 11;
+    v[p + 48] = e.1.wrapping_sub(o.2) >> 11;
+    v[p + 56] = e.0.wrapping_sub(o.3) >> 11;
+}
+
+fn row(v: &[i32; 64], out: &mut [u8; 64], r: usize)
+    requires { r < 8 }
+    ensures { out.new ≡ specs.row v.now out.old r }
+{
+    let i = 8 * r;
+    let e = even(v[i], v[i + 2], v[i + 4], v[i + 6], 33685504);
+    let o = odd(v[i + 7], v[i + 5], v[i + 3], v[i + 1]);
+    out[i] = sample(e.0.wrapping_add(o.3) >> 18);
+    out[i + 1] = sample(e.1.wrapping_add(o.2) >> 18);
+    out[i + 2] = sample(e.2.wrapping_add(o.1) >> 18);
+    out[i + 3] = sample(e.3.wrapping_add(o.0) >> 18);
+    out[i + 4] = sample(e.3.wrapping_sub(o.0) >> 18);
+    out[i + 5] = sample(e.2.wrapping_sub(o.1) >> 18);
+    out[i + 6] = sample(e.1.wrapping_sub(o.2) >> 18);
+    out[i + 7] = sample(e.0.wrapping_sub(o.3) >> 18);
+}
+
+/// Whether coefficients 1 to 63 are all 0.
+pub fn ac_zero(v: &[i32; 64]) -> bool
+    ensures { result ≡ specs.ac_zero v.now 63 }
+{
+    let mut zero = true;
+    let mut k = 1;
+    while k < 64 {
+        if v[k] != 0 {
+            zero = false;
+        }
+        k += 1;
+    }
+    zero
+}
+
+/// The inverse DCT of one block of dequantized coefficients in natural order, to 64 samples row after row, as
+/// `zune-jpeg`'s scalar `idct_int` computes it: the islow algorithm of libjpeg in i32 arithmetic that wraps, with a
+/// block of only a DC coefficient done in one step. The coefficients are used as room for the first pass.
+pub fn idct(v: &mut [i32; 64]) -> [u8; 64]
+    ensures { result ≡ specs.idct v.old }
+{
+    if ac_zero(v) {
+        let dc = sample(v[0].wrapping_add(4).wrapping_add(1024) >> 3);
+        return [dc; 64];
+    }
+    column(v, 0);
+    column(v, 1);
+    column(v, 2);
+    column(v, 3);
+    column(v, 4);
+    column(v, 5);
+    column(v, 6);
+    column(v, 7);
+    let mut out = [0u8; 64];
+    row(v, &mut out, 0);
+    row(v, &mut out, 1);
+    row(v, &mut out, 2);
+    row(v, &mut out, 3);
+    row(v, &mut out, 4);
+    row(v, &mut out, 5);
+    row(v, &mut out, 6);
+    row(v, &mut out, 7);
+    out
+}
+
+// ---- The coefficients of a block
+
+/// Where coefficient k of the zigzag order (Figure A.6) stands in the block, row after row.
+const ZIGZAG: [usize; 64] = [
+    0, 1, 8, 16, 9, 2, 3, 10, 17, 24, 32, 25, 18, 11, 4, 5, 12, 19, 26, 33, 40, 48, 41, 34, 27, 20, 13, 6, 7, 14, 21,
+    28, 35, 42, 49, 56, 57, 50, 43, 36, 29, 22, 15, 23, 30, 37, 44, 51, 58, 59, 52, 45, 38, 31, 39, 46, 53, 60, 61,
+    54, 47, 55, 62, 63,
+];
+
+/// The position of zigzag coefficient k in the block; past 63, that of 63.
+pub fn zz(k: usize) -> usize
+    ensures { result ≡ specs.zz k }
+{
+    ZIGZAG[if k > 63 { 63 } else { k }] % 64
+}
+
+fn get8(d: &[u8], i: usize) -> u32
+    ensures { result ≡ specs.at d.now i }
+{
+    if i < d.len() {
+        d[i] as u32
+    } else {
+        0
+    }
+}
+
+fn get16(d: &[u16], i: usize) -> u16
+    ensures { result ≡ specs.at d.now i }
+{
+    if i < d.len() {
+        d[i]
+    } else {
+        0
+    }
+}
+
+/// The AC coefficients that symbols RS with their extra bits give, from zigzag position `start` up to `end` (63 at
+/// most), each times 2 ^ al: the sequential scan of a baseline image (F.2.2.2, with al 0) and the first scan of a
+/// band of a progressive one (G.1.2.2). A symbol of a run past 63 writes at 63, as the crate does. The result is the
+/// position after the last coefficient, or end + 1 after an end of block.
+pub fn ac_first(block: &mut [i32; 64], start: usize, end: usize, al: u8, symbols: &[u8], values: &[u16]) -> usize
+    ensures {
+        (block.new, result) ≡ specs.ac_fold block.old start end al symbols.now values.now (length symbols.now)
+    }
+{
+    let e = if end > 63 { 63 } else { end };
+    let scale = pow2(if al > 15 { 15 } else { al as u32 }) as i32;
+    let mut k = start;
+    let mut j = 0;
+    while j < symbols.len() {
+        if k <= e {
+            let rs = symbols[j] as usize;
+            let r = rs / 16;
+            let s = rs % 16;
+            if s == 0 {
+                if r == 15 {
+                    k += 16;
+                } else {
+                    k = e + 1;
+                }
+            } else {
+                block[zz(k + r)] = extend(get16(values, j), s as u8).wrapping_mul(scale);
+                k = k + r + 1;
+            }
+        }
+        j += 1;
+    }
+    k
+}
+
+/// Each coefficient times its quantizer, in i32 arithmetic that wraps.
+pub fn dequantize(block: &[i32; 64], q: &[i32; 64]) -> [i32; 64]
+    ensures { result ≡ specs.dequantized block.now q.now 64 }
+{
+    let mut out = [0i32; 64];
+    let mut i = 0;
+    while i < 64 {
+        out[i] = block[i].wrapping_mul(q[i]);
+        i += 1;
+    }
+    out
+}
+
+/// The same for the coefficients of a progressive image, which the crate keeps in i16.
+pub fn dequantize16(block: &[i16; 64], q: &[i32; 64]) -> [i32; 64]
+    ensures { result ≡ specs.dequantized block.now q.now 64 }
+{
+    let mut out = [0i32; 64];
+    let mut i = 0;
+    while i < 64 {
+        out[i] = (block[i] as i32).wrapping_mul(q[i]);
+        i += 1;
+    }
+    out
+}
+
+// ---- Successive approximation, on coefficients in i16 as the crate keeps them
+
+/// The low 16 bits of `x`, read as a signed number.
+fn wrap16(x: i32) -> i16
+    ensures { result ≡ specs.w16 x }
+{
+    ((x.cast_unsigned() % 65536) as u16).cast_signed()
+}
+
+/// The first scan of the DC coefficients (G.1.2.1): the prediction plus the difference, as an i16 times 2 ^ al.
+/// The result is the new prediction and the coefficient.
+pub fn dc_first(pred: i32, diff: i32, al: u8) -> (i32, i16)
+    ensures {
+        (result.0 ≡ specs.wa pred diff)
+        × (result.1 ≡ specs.w16 (specs.w16 (specs.wa pred diff) *ℤ pos (2 ^ min al 15)))
+    }
+{
+    let p = pred.wrapping_add(diff);
+    let scale = pow2(if al > 15 { 15 } else { al as u32 }) as i32;
+    (p, wrap16((wrap16(p) as i32) * scale))
+}
+
+/// A refinement scan of the DC coefficients: a bit of 1 adds 2 ^ al.
+pub fn dc_refine(c: i16, bit: u32, al: u8) -> i16
+    ensures { result ≡ cond (eqb bit 1) (specs.w16 (c +ℤ pos (2 ^ min al 15))) c }
+{
+    if bit == 1 {
+        wrap16(c as i32 + pow2(if al > 15 { 15 } else { al as u32 }) as i32)
+    } else {
+        c
+    }
+}
+
+/// A correction bit for a coefficient that is already nonzero.
+fn corrected(c: i16, al: u32, bit: u32) -> i16
+    requires { al < 16 }
+    ensures { result ≡ specs.corrected c al bit }
+{
+    let m = pow2(al) as i32;
+    if bit == 1 && (c.cast_unsigned() >> al) % 2 != 1 {
+        if c > 0 {
+            wrap16(c as i32 + m)
+        } else {
+            wrap16(c as i32 - m)
+        }
+    } else {
+        c
+    }
+}
+
+/// The pass of G.1.2.3 from zigzag position k to e: each nonzero coefficient takes the next correction bit, and zero
+/// ones are counted until the zero after r of them. The result is where it stopped and the number of bits taken.
+fn run_pass(block: &mut [i16; 64], k: usize, e: usize, r: usize, a: u32, bits: &[u8]) -> (usize, usize)
+    requires { (k ≤ e) × (e ≤ 63) × (a ≤ 15) }
+    ensures { (block.new, result.0, result.1) ≡ specs.pass block.old k e r a bits.now 0 64 }
+    ensures stop { result.0 ≤ e }
+{
+    let mut k = k;
+    let mut r = r;
+    let mut used = 0;
+    let mut f: usize = 64;
+    while f > 0 {
+        let p = zz(k);
+        let c = block[p];
+        if c == 0 {
+            if r == 0 || k == e {
+                break;
+            }
+            r -= 1;
+        } else {
+            block[p] = corrected(c, a, get8(bits, used));
+            used += 1;
+            if k == e {
+                break;
+            }
+        }
+        k += 1;
+        f -= 1;
+    }
+    (k, used)
+}
+
+/// One symbol of a refinement scan of AC coefficients (G.1.2.3), at zigzag position k of a band that ends at `end`
+/// (63 at most): from k on, each nonzero coefficient takes the next correction bit from `bits`, and zero ones are
+/// counted, until the zero after r of them; there the new coefficient `value` goes, if it isn't 0. The result is the
+/// position after it and the number of correction bits taken.
+pub fn refine(block: &mut [i16; 64], k: usize, end: usize, r: u8, value: i16, al: u8, bits: &[u8]) -> (usize, usize)
+    ensures {
+        (block.new, result.0, result.1)
+        ≡ specs.refine_step block.old (min k 64) (min end 63) r value (min al 15) bits.now
+    }
+{
+    let e = if end > 63 { 63 } else { end };
+    let a = if al > 15 { 15 } else { al as u32 };
+    let k = if k > 64 { 64 } else { k };
+    let (stop, used) = if k <= e { run_pass(block, k, e, r as usize, a, bits) } else { (k, 0) };
+    if value != 0 {
+        block[zz(stop)] = value;
+    }
+    (stop + 1, used)
+}
+
+/// The rest of a block in an EOB run of a refinement scan: each nonzero coefficient from zigzag position k up to
+/// `end` takes a correction bit. The result is the number of bits taken.
+pub fn refine_rest(block: &mut [i16; 64], k: usize, end: usize, al: u8, bits: &[u8]) -> usize
+    ensures { (block.new, result) ≡ specs.refine_rest block.old k (min end 63) (min al 15) bits.now 0 64 }
+{
+    let e = if end > 63 { 63 } else { end };
+    let a = if al > 15 { 15 } else { al as u32 };
+    let mut k = k;
+    let mut used = 0;
+    let mut f: usize = 64;
+    while f > 0 && k <= e {
+        let p = zz(k);
+        let c = block[p];
+        if c != 0 {
+            block[p] = corrected(c, a, get8(bits, used));
+            used += 1;
+        }
+        k += 1;
+        f -= 1;
+    }
+    used
+}
+
+// ---- Huffman decoding (F.2.2.3)
+
+/// DECODE over the code lengths 1 to n (16 at most) of a table with `counts` codes of each length and the symbols
+/// `values`, for the 16 bits `bits`: `l * 256 + symbol` for the first length l whose first l bits are a code of that
+/// length, or 0 if none is. MINCODE and VALPTR are counted as the lengths go up.
+pub fn search(counts: &[u8], values: &[u8], bits: u32, n: usize) -> u32
+    ensures { result ≡ specs.search counts.now values.now (bits % 65536) 0 (min n 16) }
+{
+    let b = bits % 65536;
+    let n = if n > 16 { 16 } else { n };
+    let mut m: u32 = 0;
+    let mut vp: u32 = 0;
+    let mut l = 0;
+    while l < n {
+        let cnt = get8(counts, l);
+        let c = b >> (15 - l);
+        if m <= c && c < m + cnt {
+            return (l as u32 + 1) * 256 + get8(values, (vp + c - m) as usize);
+        }
+        vp += cnt;
+        m = (m + cnt) * 2;
+        l += 1;
+    }
+    0
+}
+
+/// The table of the codes of up to 9 bits: entry p is what DECODE gives for 9 bits p, over the lengths 1 to 9.
+pub fn lookup_table(counts: &[u8], values: &[u8]) -> Vec<u32>
+    ensures { result ≡ specs.lookup counts.now values.now 512 }
+{
+    let mut out: Vec<u32> = Vec::new();
+    let mut p: u32 = 0;
+    while p < 512 {
+        out.push(search(counts, values, p * 128, 9));
+        p += 1;
+    }
+    out
+}
+
+/// DECODE for the next 16 bits, `l * 256 + symbol`, or 0 for bits that start no code: one look in the table for a
+/// code of up to 9 bits, else the search over every length.
+pub fn decode(lookup: &[u32], counts: &[u8], values: &[u8], bits: u32) -> u32
+    ensures {
+        lookup.now ≡ specs.lookup counts.now values.now 512
+        → result ≡ specs.decode counts.now values.now (bits % 65536)
+    }
+{
+    let b = bits % 65536;
+    let i = (b / 128) as usize;
+    if i < lookup.len() {
+        let e = lookup[i];
+        if e != 0 {
+            return e;
+        }
+    }
+    search(counts, values, b, 16)
+}
+
+// ---- The bytes of an entropy-coded segment (B.1.1.5, F.1.2.3)
+
+/// The first position from `i` on that doesn't hold 0xFF, or the end of the data.
+fn skip_fill(data: &[u8], i: usize) -> usize
+    ensures { result ≡ specs.skip_fill data.now i (length data.now) }
+    ensures after { i ≤ result }
+{
+    let mut k = i;
+    while k < data.len() && data[k] == 0xFF {
+        k += 1;
+    }
+    k
+}
+
+/// The next byte of an entropy-coded segment from position `pos`: a byte other than 0xFF stands for itself; 0xFF,
+/// after any 0xFF fill bytes, stands for itself when a stuffed 0x00 follows, and when the data ends; any other byte
+/// after it is a marker, which ends the segment and gives 0. The result is the byte, the position after it (that of
+/// the 0xFF before a marker), and the marker, or 256 for none. At the end of the data the byte is 0.
+pub fn segment_byte(data: &[u8], pos: usize) -> (u32, usize, u32)
+    ensures { result ≡ specs.segment_byte data.now pos }
+{
+    if pos >= data.len() {
+        return (0, pos, 256);
+    }
+    let b = data[pos];
+    if b != 0xFF {
+        return (b as u32, pos + 1, 256);
+    }
+    let k = skip_fill(data, pos + 1);
+    if k >= data.len() {
+        return (255, data.len(), 256);
+    }
+    if data[k] == 0 {
+        return (255, k + 1, 256);
+    }
+    (0, k - 1, data[k] as u32)
+}
+
+// ---- Padding
+
+/// A row of `n` samples whose samples from `visible` on repeat the last visible one, as a component is padded out to
+/// whole blocks (A.2.4). With no visible sample, sample 0 is repeated.
+pub fn pad_row(row: &[u16], visible: usize, n: usize) -> Vec<u16>
+    ensures { result ≡ specs.padded row.now visible n }
+{
+    let last = get16(row, if visible > 0 { visible - 1 } else { 0 });
+    let mut out: Vec<u16> = Vec::new();
+    let mut i = 0;
+    while i < n {
+        out.push(if i < visible { get16(row, i) } else { last });
+        i += 1;
+    }
+    out
+}

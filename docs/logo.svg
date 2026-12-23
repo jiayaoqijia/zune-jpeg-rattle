@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128" role="img" aria-label="zune-jpeg-rattle: an 8 by 8 block whose coefficients run in zigzag order, and a check mark, between brackets">
+  <rect width="128" height="128" rx="28" fill="#16213a"/>
+  <g fill="none" stroke="#4f6fa8" stroke-width="5" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M26 34 H16 V94 H26"/>
+    <path d="M102 34 H112 V94 H102"/>
+  </g>
+  <rect x="34" y="34" width="52" height="52" rx="5" fill="none" stroke="#7fa7ff" stroke-width="3" opacity="0.45"/>
+  <g fill="none" stroke="#7fa7ff" stroke-width="1.5" opacity="0.3">
+    <path d="M47 34 V86 M60 34 V86 M73 34 V86 M34 47 H86 M34 60 H86 M34 73 H86"/>
+  </g>
+  <rect x="34" y="34" width="13" height="13" rx="3" fill="#7fa7ff"/>
+  <path d="M40.5 40.5 H53.5 L40.5 53.5 V66.5 L66.5 40.5 H79.5 L40.5 79.5" fill="none" stroke="#7fa7ff" stroke-width="3.5" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M74 76 L84 86 L102 64" fill="none" stroke="#5fe3a1" stroke-width="8" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>

@@ -1,0 +1,10 @@
+load("@rattle//bazel:rules.bzl", "rattle_library")
+
+rattle_library(
+    name = "zune_jpeg",
+    visibility = ["//visibility:public"],
+    deps = [
+        "@rattle//library/std",
+        "//jpeg_math",
+    ],
+)

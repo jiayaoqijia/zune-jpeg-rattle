@@ -1,0 +1,115 @@
+-- Copyright 2026 The zune-jpeg-rattle Authors
+-- SPDX-License-Identifier: GPL-3.0-only
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Rattle.jpeg_math.crate.given use
+    ac_first-given, ac_zero-given, blend-given, canonical-given, dequantize-given, dequantize16-given,
+    lookup_table-given, pad_row-given, refine_rest-given, run_pass-given, skip_fill-given, search-given, widen-given
+from Rattle.jpeg_math.specs.Pixels use
+    ac_fold, at, blended, codes, dequantized, first, lookup, padded, pass, run, valid, valptr, widened
+from Rattle.jpeg_math.specs.Pixels use
+    ac_zero as zero_upto, refine_rest as rest_of, search as search_from, skip_fill as skip_from
+from RattleGenerated.Prelude use
+    Bool, pos, true, length, min, ◌*◌, ◌+◌, ◌++◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≡◌, ◌≤◌, ◌||◌, ◌%◌, eqb, ltb
+
+abbrev pub canonical {𝓁} : canonical-given {𝓁, _}
+canonical = record {
+  loop-l = λ now. (now.l ≤ length now.counts.now) × (length now.counts.now ≤ 16)
+    × (now.out ≡ codes now.counts.now now.l) × (now.code ≡ first now.counts.now now.l)
+    × (valid now.counts.now now.l ≡ true) × (now.code < 2 ^ (now.l + 1));
+  loop-l-measure = λ now. length now.counts - now.l;
+  loop-j = λ now. (now.l < length now.counts.now) × (length now.counts.now ≤ 16) × (now.j ≤ now.n)
+    × (now.n ≡ at now.counts.now now.l) × (now.code ≡ first now.counts.now now.l)
+    × (now.out ≡ codes now.counts.now now.l ++ run now.code now.j)
+    × (valid now.counts.now now.l ≡ true) × (now.code < 2 ^ (now.l + 1))
+    × ((eqb now.n 0 || ltb (now.code + now.n) (2 ^ (now.l + 1))) ≡ true);
+  loop-j-measure = λ now. now.n - now.j;
+}
+
+abbrev pub widen {𝓁} : widen-given {𝓁, _}
+widen = record {
+  loop-k = λ now. (now.k ≤ length now.d.now) × (now.s ≡ min now.shift 31)
+    × (now.out ≡ widened now.d.now now.s now.even now.odd now.k);
+  loop-k-measure = λ now. length now.d - now.k;
+}
+
+abbrev pub blend {𝓁} : blend-given {𝓁, _}
+blend = record {
+  loop-k = λ now. (now.k ≤ length now.d.now) × (now.s ≡ min now.shift 31)
+    × (now.out ≡ blended now.d.now now.near.now now.round now.s now.k);
+  loop-k-measure = λ now. length now.d - now.k;
+}
+
+abbrev pub ac_zero {𝓁} : ac_zero-given {𝓁, _}
+ac_zero = record {
+  loop-k = λ now. (1 ≤ now.k) × (now.k ≤ 64) × (now.zero ≡ zero_upto now.v.now (now.k - 1));
+  loop-k-measure = λ now. 64 - now.k;
+}
+
+abbrev pub ac_first {𝓁} : ac_first-given {𝓁, _}
+ac_first = record {
+  loop-j = λ now. (now.j ≤ length now.symbols.now) × (now.e ≡ min now.end 63) × (now.scale ≡ pos (2 ^ min now.al 15))
+    × ((now.block.old, now.k)
+       ≡ ac_fold now.args.block.old now.start now.end now.al now.symbols.now now.values.now now.j);
+  loop-j-measure = λ now. length now.symbols - now.j;
+}
+
+abbrev pub dequantize {𝓁} : dequantize-given {𝓁, _}
+dequantize = record {
+  loop-i = λ now. (now.i ≤ 64) × (now.out ≡ dequantized now.block.now now.q.now now.i);
+  loop-i-measure = λ now. 64 - now.i;
+}
+
+abbrev pub dequantize16 {𝓁} : dequantize16-given {𝓁, _}
+dequantize16 = record {
+  loop-i = λ now. (now.i ≤ 64) × (now.out ≡ dequantized now.block.now now.q.now now.i);
+  loop-i-measure = λ now. 64 - now.i;
+}
+
+abbrev pub run_pass {𝓁} : run_pass-given {𝓁, _}
+run_pass = record {
+  loop-f = λ now. (now.k ≤ now.e) × (now.used + now.f ≤ 64)
+    × (pass now.args.block.old now.args.k now.e now.args.r now.a now.bits.now 0 64
+       ≡ pass now.block.old now.k now.e now.r now.a now.bits.now now.used now.f);
+  loop-f-measure = λ now. now.f;
+}
+
+abbrev pub refine_rest {𝓁} : refine_rest-given {𝓁, _}
+refine_rest = record {
+  loop-f = λ now. (now.e ≡ min now.end 63) × (now.a ≡ min now.al 15) × (now.used + now.f ≤ 64)
+    × (rest_of now.args.block.old now.args.k now.e now.a now.bits.now 0 64
+       ≡ rest_of now.block.old now.k now.e now.a now.bits.now now.used now.f);
+  loop-f-measure = λ now. now.f;
+}
+
+abbrev pub search {𝓁} : search-given {𝓁, _}
+search = record {
+  loop-l = λ now. (now.b ≡ now.bits % 65536) × (now.n ≡ min now.args.n 16) × (now.l ≤ now.n)
+    × (now.m ≡ first now.counts.now now.l) × (now.vp ≡ valptr now.counts.now now.l)
+    × (now.m + 512 ≤ 512 * 2 ^ now.l) × (now.vp ≤ 256 * now.l)
+    × (search_from now.counts.now now.values.now now.b 0 now.n
+       ≡ search_from now.counts.now now.values.now now.b now.l (now.n - now.l));
+  loop-l-measure = λ now. now.n - now.l;
+}
+
+abbrev pub lookup_table {𝓁} : lookup_table-given {𝓁, _}
+lookup_table = record {
+  loop-p = λ now. (now.p ≤ 512) × (now.out ≡ lookup now.counts.now now.values.now now.p);
+  loop-p-measure = λ now. 512 - now.p;
+}
+
+abbrev pub skip_fill {𝓁} : skip_fill-given {𝓁, _}
+skip_fill = record {
+  loop-k = λ now. (now.i ≤ now.k)
+    × (skip_from now.data.now now.i (length now.data.now)
+       ≡ skip_from now.data.now now.k (length now.data.now - (now.k - now.i)));
+  loop-k-measure = λ now. length now.data - now.k;
+}
+
+abbrev pub pad_row {𝓁} : pad_row-given {𝓁, _}
+pad_row = record {
+  loop-i = λ now. (now.i ≤ now.n) × (now.last ≡ at now.row.now (now.visible - 1))
+    × (now.out ≡ padded now.row.now now.visible now.i);
+  loop-i-measure = λ now. now.n - now.i;
+}

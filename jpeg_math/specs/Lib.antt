@@ -1,0 +1,9 @@
+-- Copyright 2026 The zune-jpeg-rattle Authors
+-- SPDX-License-Identifier: GPL-3.0-only
+
+-- `Pixels` says what each proved function of `jpeg_math` computes; contracts mention nothing else. `Lemmas` holds
+-- theorems about it for other projects, and a reviewer can skip it.
+
+pub mod Pixels
+pub from Pixels use *
+pub mod Lemmas

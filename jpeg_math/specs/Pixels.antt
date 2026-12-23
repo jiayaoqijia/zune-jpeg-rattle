@@ -1,0 +1,309 @@
+-- Copyright 2026 The zune-jpeg-rattle Authors
+-- SPDX-License-Identifier: GPL-3.0-only
+
+-- The arithmetic of a baseline JPEG decoder (ITU-T T.81) that decides its pixels: the sign of a coefficient, the
+-- canonical Huffman codes of a table, and, as `zune-jpeg` 0.5 computes them, the upsampling of chroma and the
+-- conversion of YCbCr to RGB. A row of samples is a list of numbers; `at d i` is sample i of d, or 0 past its end.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], cond, eqb, false, leb, length, ltb, min, not, pos, true, ℕ, ℤ, ◌%◌, ◌&&◌,
+    ◌*◌, ◌*ℤ◌, ◌++◌, ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌^◌, ◌||◌, ◌∷◌, ◌≤◌
+from RattleIntegers.Integer use floor_div, ltb_ℤ, magnitude, negsuc
+from Rattle.core.specs.Numbers.Int use unsigned, wrapped
+from native.List use get_or, replicate, set
+
+abbrev pub at : List ℕ → ℕ → ℕ
+at d i = get_or d i 0
+
+-- F.2.2.1, EXTEND: s bits read as v give v when the top bit is set, and v - (2^s - 1) when it isn't. No bits give 0,
+-- and so, here, do more than 16.
+abbrev pub extend : ℕ → ℕ → ℤ
+extend v s = cond (eqb s 0 || ltb 16 s) (pos 0) (cond (ltb v (2 ^ (s - 1))) (pos v -ℤ pos (2 ^ s - 1)) (pos v))
+
+-- C.2, the codes of a table: the codes of each length in turn, counting up, doubled from one length to the next.
+-- `counts` holds the number of codes of length 1, 2, 3 and so on. `first counts l` is the first code of length l + 1.
+abbrev pub run : ℕ → ℕ → List ℕ
+run _ zero = []
+run c (suc n) = run c n ++ [ c + n ]
+
+abbrev pub first : List ℕ → ℕ → ℕ
+first _ zero = 0
+first counts (suc l) = (first counts l + at counts l) * 2
+
+-- The codes of the lengths up to l, one for each symbol in order.
+abbrev pub codes : List ℕ → ℕ → List ℕ
+codes _ zero = []
+codes counts (suc l) = codes counts l ++ run (first counts l) (at counts l)
+
+-- A table is accepted when no length's codes reach the code of all ones: the code after the last one of each length
+-- that has codes stays below 2^length.
+abbrev pub valid : List ℕ → ℕ → Bool
+valid _ zero = true
+valid counts (suc l) = valid counts l && (eqb (at counts l) 0 || ltb (first counts l + at counts l) (2 ^ (l + 1)))
+
+-- Upsampling a row to twice its width, as `zune-jpeg` does: each output sample is three times its input sample plus
+-- the neighbour on its side, the edge samples their own neighbours, plus a rounding constant, shifted right.
+abbrev pub widened : List ℕ → ℕ → ℕ → ℕ → ℕ → List ℕ
+widened _ _ _ _ zero = []
+widened d s e o (suc k) =
+    widened d s e o k
+    ++ [ (3 * at d k + at d (k - 1) + e) / 2 ^ s, (3 * at d k + at d (min (k + 1) (length d - 1)) + o) / 2 ^ s ]
+
+-- Upsampling between two rows: three times the sample plus the one in the other row, plus r, shifted right.
+abbrev pub blended : List ℕ → List ℕ → ℕ → ℕ → ℕ → List ℕ
+blended _ _ _ _ zero = []
+blended d n r s (suc k) = blended d n r s k ++ [ (3 * at d k + at n k + r) / 2 ^ s ]
+
+-- YCbCr to RGB as `zune-jpeg` computes it, in 16- and 15-bit fixed point:
+--   r = y + (cr - 128) + ((26345 (cr - 128) + 32768) >> 16)
+--   g = y - ((23401 (cr - 128) + 11277 (cb - 128) + 16383) >> 15)
+--   b = y + (cb - 128) + ((25297 (cb - 128) + 16384) >> 15)
+-- each clamped to 0 ..= 255. Here the shifts of negative numbers are written with a multiple of 2^16 or 2^15 added
+-- inside and taken away outside, which keeps every step a natural number.
+abbrev pub red : ℕ → ℕ → ℕ
+red y cr = min 255 ((y + cr + (26345 * cr + 68480) / 65536) - 180)
+
+abbrev pub green : ℕ → ℕ → ℕ → ℕ
+green y cb cr = min 255 ((y + 136) - (23401 * cr + 11277 * cb + 34047) / 32768)
+
+abbrev pub blue : ℕ → ℕ → ℕ
+blue y cb = min 255 ((y + cb + (25297 * cb + 22400) / 32768) - 227)
+
+-- ---- Signed values
+
+abbrev pub ati : List ℤ → ℕ → ℤ
+ati d i = get_or d i (pos 0)
+
+-- The low 32 or 16 bits of a value, read as a signed number: what i32 and i16 arithmetic gives when it wraps.
+abbrev pub w32 : ℤ → ℤ
+w32 x = wrapped 32 x
+
+abbrev pub w16 : ℤ → ℤ
+w16 x = wrapped 16 x
+
+-- An arithmetic shift right, which rounds down.
+abbrev pub shr : ℤ → ℕ → ℤ
+shr a n = floor_div a (2 ^ n)
+
+abbrev pub is_zero : ℤ → Bool
+is_zero x = eqb (magnitude x) 0
+
+-- A sample, clamped to 0 ..= 255.
+abbrev pub sample : ℤ → ℕ
+sample x = cond (ltb_ℤ x (pos 0)) 0 (cond (ltb_ℤ (pos 255) x) 255 (magnitude x))
+
+-- ---- The inverse DCT (A.3.3), as the islow algorithm of libjpeg that `zune-jpeg` 0.5 runs, in i32 arithmetic that
+-- wraps, with constants in 13-bit fixed point. Each pass splits eight inputs into an even and an odd part.
+
+abbrev pub wa : ℤ → ℤ → ℤ
+wa a b = w32 (a +ℤ b)
+
+abbrev pub ws : ℤ → ℤ → ℤ
+ws a b = w32 (a -ℤ b)
+
+abbrev pub wm : ℤ → ℤ → ℤ
+wm a b = w32 (a *ℤ b)
+
+-- The even part, from inputs 0, 2, 4 and 6, with the rounding constant of the pass added.
+abbrev pub even : ℤ → ℤ → ℤ → ℤ → ℤ → ℤ × ℤ × ℤ × ℤ
+even i0 i2 i4 i6 round =
+    let p1 = wm (wa i2 i6) (pos 4433) in
+    let t2 = wa p1 (wm i6 (negsuc 15136)) in
+    let t3 = wa p1 (wm i2 (pos 6270)) in
+    let t0 = wm (wa i0 i4) (pos 8192) in
+    let t1 = wm (ws i0 i4) (pos 8192) in
+    (wa (wa t0 t3) round, wa (wa t1 t2) round, wa (ws t1 t2) round, wa (ws t0 t3) round)
+
+-- The odd part, from inputs 7, 5, 3 and 1.
+abbrev pub odd : ℤ → ℤ → ℤ → ℤ → ℤ × ℤ × ℤ × ℤ
+odd t0 t1 t2 t3 =
+    let p3 = wa t0 t2 in
+    let p4 = wa t1 t3 in
+    let p1 = wa t0 t3 in
+    let p2 = wa t1 t2 in
+    let p5 = wm (wa p3 p4) (pos 9633) in
+    let q1 = wa p5 (wm p1 (negsuc 7372)) in
+    let q2 = wa p5 (wm p2 (negsuc 20994)) in
+    let q3 = wm p3 (negsuc 16068) in
+    let q4 = wm p4 (negsuc 3195) in
+    (wa (wm t0 (pos 2446)) (wa q1 q3), wa (wm t1 (pos 16819)) (wa q2 q4), wa (wm t2 (pos 25172)) (wa q2 q3),
+     wa (wm t3 (pos 12299)) (wa q1 q4))
+
+-- The first pass, on column p: rounded with 2^10 and shifted right by 11.
+abbrev pub column : List ℤ → ℕ → List ℤ
+column v p =
+    let e = even (ati v p) (ati v (p + 16)) (ati v (p + 32)) (ati v (p + 48)) (pos 1024) in
+    let o = odd (ati v (p + 56)) (ati v (p + 40)) (ati v (p + 24)) (ati v (p + 8)) in
+    set (set (set (set (set (set (set (set v
+        p (shr (wa e.0 o.3) 11))
+        (p + 8) (shr (wa e.1 o.2) 11))
+        (p + 16) (shr (wa e.2 o.1) 11))
+        (p + 24) (shr (wa e.3 o.0) 11))
+        (p + 32) (shr (ws e.3 o.0) 11))
+        (p + 40) (shr (ws e.2 o.1) 11))
+        (p + 48) (shr (ws e.1 o.2) 11))
+        (p + 56) (shr (ws e.0 o.3) 11)
+
+-- The second pass, on row r of the first pass's result: with 2^17 to round and 128 << 18 to bring the samples up to
+-- 0 ..= 255, shifted right by 18 and clamped.
+abbrev pub row : List ℤ → List ℕ → ℕ → List ℕ
+row v out r =
+    let i = 8 * r in
+    let e = even (ati v i) (ati v (i + 2)) (ati v (i + 4)) (ati v (i + 6)) (pos 33685504) in
+    let o = odd (ati v (i + 7)) (ati v (i + 5)) (ati v (i + 3)) (ati v (i + 1)) in
+    set (set (set (set (set (set (set (set out
+        i (sample (shr (wa e.0 o.3) 18)))
+        (i + 1) (sample (shr (wa e.1 o.2) 18)))
+        (i + 2) (sample (shr (wa e.2 o.1) 18)))
+        (i + 3) (sample (shr (wa e.3 o.0) 18)))
+        (i + 4) (sample (shr (ws e.3 o.0) 18)))
+        (i + 5) (sample (shr (ws e.2 o.1) 18)))
+        (i + 6) (sample (shr (ws e.1 o.2) 18)))
+        (i + 7) (sample (shr (ws e.0 o.3) 18))
+
+abbrev pub columns : List ℤ → List ℤ
+columns v = column (column (column (column (column (column (column (column v 0) 1) 2) 3) 4) 5) 6) 7
+
+abbrev pub rows : List ℤ → List ℕ
+rows v = row v (row v (row v (row v (row v (row v (row v (row v (replicate 64 0) 0) 1) 2) 3) 4) 5) 6) 7
+
+-- Whether coefficients 1 to n are all 0.
+abbrev pub ac_zero : List ℤ → ℕ → Bool
+ac_zero _ zero = true
+ac_zero v (suc n) = ac_zero v n && is_zero (ati v (suc n))
+
+-- A block of only a DC coefficient has 64 equal samples, which the crate computes in one step.
+abbrev pub flat : ℤ → ℕ
+flat dc = sample (shr (wa (wa dc (pos 4)) (pos 1024)) 3)
+
+abbrev pub idct : List ℤ → List ℕ
+idct v = cond (ac_zero v 63) (replicate 64 (flat (ati v 0))) (rows (columns v))
+
+-- ---- The coefficients of a block
+
+-- Where the coefficient k of the zigzag order (Figure A.6) stands in the block, row after row.
+abbrev pub zigzag : List ℕ
+zigzag =
+    [ 0, 1, 8, 16, 9, 2, 3, 10, 17, 24, 32, 25, 18, 11, 4, 5, 12, 19, 26, 33, 40, 48, 41, 34, 27, 20, 13, 6, 7, 14,
+      21, 28, 35, 42, 49, 56, 57, 50, 43, 36, 29, 22, 15, 23, 30, 37, 44, 51, 58, 59, 52, 45, 38, 31, 39, 46, 53, 60,
+      61, 54, 47, 55, 62, 63 ]
+
+-- The position of zigzag coefficient k, k past 63 taken as 63, as the crate does.
+abbrev pub zz : ℕ → ℕ
+zz k = at zigzag (min k 63) % 64
+
+-- One symbol RS of a scan that codes AC coefficients start ..= end for the first time (F.1.2.2, G.1.2.2), with its
+-- extra bits v, at zigzag position k: a run of R zeros and then a coefficient of S bits, times 2 ^ al; or 16 zeros
+-- (R = 15, S = 0); or the end of the block (S = 0), after which nothing changes. Positions past end are left alone.
+abbrev pub ac_step : (List ℤ × ℕ) → ℕ → ℕ → ℕ → ℕ → List ℤ × ℕ
+ac_step st e al rs v =
+    let b = st.0 in
+    let k = st.1 in
+    let r = rs / 16 in
+    let s = rs % 16 in
+    cond (ltb e k) (b, k)
+        (cond (eqb s 0)
+            (cond (eqb r 15) (b, k + 16) (b, e + 1))
+            (set b (zz (k + r)) (w32 (extend v s *ℤ pos (2 ^ min al 15))), k + r + 1))
+
+-- The first n symbols of a block, from zigzag position k, with the end clamped to 63.
+abbrev pub ac_fold : List ℤ → ℕ → ℕ → ℕ → List ℕ → List ℕ → ℕ → List ℤ × ℕ
+ac_fold b k e al rs vs zero = (b, k)
+ac_fold b k e al rs vs (suc n) = ac_step (ac_fold b k e al rs vs n) (min e 63) al (at rs n) (at vs n)
+
+-- Dequantization: each coefficient times its quantizer, in i32 that wraps.
+abbrev pub dequantized : List ℤ → List ℤ → ℕ → List ℤ
+dequantized b q zero = replicate 64 (pos 0)
+dequantized b q (suc n) = set (dequantized b q n) n (wm (ati b n) (ati q n))
+
+-- ---- Successive approximation (G.1.2.1 and G.1.2.3), on coefficients kept in i16 as the crate keeps them
+
+-- Bit al of a coefficient's 16 bits.
+abbrev pub bit_set : ℤ → ℕ → Bool
+bit_set c al = eqb ((unsigned 16 c / 2 ^ al) % 2) 1
+
+-- A correction bit of 1 adds 2 ^ al to the magnitude of a coefficient whose bit al is still clear.
+abbrev pub corrected : ℤ → ℕ → ℕ → ℤ
+corrected c al bit =
+    cond (eqb bit 1 && not (bit_set c al))
+        (cond (ltb_ℤ (pos 0) c) (w16 (c +ℤ pos (2 ^ al))) (w16 (c -ℤ pos (2 ^ al)))) c
+
+-- G.1.2.3: from zigzag position k up to e, each coefficient that is already nonzero takes the next correction bit,
+-- and zero ones are counted until the zero after r of them, where the pass stops. The result is the block, the
+-- position where the pass stopped, and the number of correction bits taken.
+unfoldable pub pass : List ℤ → ℕ → ℕ → ℕ → ℕ → List ℕ → ℕ → ℕ → List ℤ × ℕ × ℕ
+pass b k e r al bits j zero = (b, k, j)
+pass b k e r al bits j (suc f) =
+    let c = ati b (zz k) in
+    cond (is_zero c)
+        (cond (eqb r 0 || eqb k e) (b, k, j) (pass b (k + 1) e (r - 1) al bits j f))
+        (let b2 = set b (zz k) (corrected c al (at bits j)) in
+         cond (eqb k e) (b2, k, j + 1) (pass b2 (k + 1) e r al bits (j + 1) f))
+
+-- One symbol of a refinement scan: the pass, when k is at most e, then the new coefficient, if there is one, at the
+-- position where it stopped. The result is the block, the position after it, and the bits taken.
+abbrev pub refine_step : List ℤ → ℕ → ℕ → ℕ → ℤ → ℕ → List ℕ → List ℤ × ℕ × ℕ
+refine_step b k e r value al bits =
+    let p = cond (leb k e) (pass b k e r al bits 0 64) (b, k, 0) in
+    (cond (is_zero value) p.0 (set p.0 (zz p.1) value), p.1 + 1, p.2)
+
+-- The end of a block in an EOB run: every nonzero coefficient from k to e takes a correction bit.
+unfoldable pub refine_rest : List ℤ → ℕ → ℕ → ℕ → List ℕ → ℕ → ℕ → List ℤ × ℕ
+refine_rest b k e al bits j zero = (b, j)
+refine_rest b k e al bits j (suc f) =
+    cond (ltb e k) (b, j)
+        (let c = ati b (zz k) in
+         cond (is_zero c) (refine_rest b (k + 1) e al bits j f)
+             (refine_rest (set b (zz k) (corrected c al (at bits j))) (k + 1) e al bits (j + 1) f))
+
+-- ---- Huffman decoding (F.2.2.3): MINCODE, MAXCODE and VALPTR from the codes of C.2
+
+-- The number of codes shorter than l + 1 bits: VALPTR of length l + 1.
+abbrev pub valptr : List ℕ → ℕ → ℕ
+valptr _ zero = 0
+valptr counts (suc l) = valptr counts l + at counts l
+
+-- DECODE: the first length l, from `from` + 1 on, n lengths in all, whose first l bits of the 16 in `bits` are a
+-- code of that length: a code from MINCODE up to below MINCODE + the number of codes. The result is
+-- `l * 256 + symbol`; 0 when no length has one.
+unfoldable pub search : List ℕ → List ℕ → ℕ → ℕ → ℕ → ℕ
+search counts values bits from zero = 0
+search counts values bits from (suc n) =
+    let l = from + 1 in
+    let c = bits / 2 ^ (16 - l) in
+    let m = first counts from in
+    cond (leb m c && ltb c (m + at counts from))
+        (l * 256 + at values (valptr counts from + (c - m)))
+        (search counts values bits l n)
+
+abbrev pub decode : List ℕ → List ℕ → ℕ → ℕ
+decode counts values bits = search counts values bits 0 16
+
+-- The table of 512 entries: for 9 bits p, the code of up to 9 bits that they start with, as `decode` gives it.
+abbrev pub lookup : List ℕ → List ℕ → ℕ → List ℕ
+lookup counts values zero = []
+lookup counts values (suc p) = lookup counts values p ++ [ search counts values (p * 128) 0 9 ]
+
+-- ---- The bytes of an entropy-coded segment (B.1.1.5 and F.1.2.3)
+
+-- The first position from i on that doesn't hold 0xFF, looking at n positions at most.
+unfoldable pub skip_fill : List ℕ → ℕ → ℕ → ℕ
+skip_fill d i zero = i
+skip_fill d i (suc n) = cond (ltb i (length d) && eqb (at d i) 255) (skip_fill d (i + 1) n) i
+
+-- The next byte of the segment from pos: the byte, the position after it, and the marker that ends the segment, or
+-- 256 for none. 0xFF is a byte of the data when a 0x00 follows it, after any 0xFF fill bytes; any other byte after it
+-- is a marker, and the position stays at the 0xFF before the marker.
+abbrev pub segment_byte : List ℕ → ℕ → ℕ × ℕ × ℕ
+segment_byte d p =
+    cond (leb (length d) p) (0, p, 256)
+        (cond (not (eqb (at d p) 255)) (at d p, p + 1, 256)
+            (let k = skip_fill d (p + 1) (length d) in
+             cond (leb (length d) k) (255, length d, 256)
+                 (cond (eqb (at d k) 0) (255, k + 1, 256) (0, k - 1, at d k))))
+
+-- ---- Padding (A.2.4): a row of n samples, those from v on equal to the last visible one.
+abbrev pub padded : List ℕ → ℕ → ℕ → List ℕ
+padded r v zero = []
+padded r v (suc n) = padded r v n ++ [ cond (ltb n v) (at r n) (at r (v - 1)) ]

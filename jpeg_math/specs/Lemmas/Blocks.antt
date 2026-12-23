@@ -1,0 +1,18 @@
+-- Copyright 2026 The zune-jpeg-rattle Authors
+-- SPDX-License-Identifier: GPL-3.0-only
+
+-- For callers: what the IDCT and EXTEND give in their simplest cases.
+
+from Prim.Native.Nat use ℕ
+from RattleGenerated.Prelude use List, pos, true, ℤ, ◌≡◌
+from Rattle.jpeg_math.specs.Pixels use ac_zero, ati, extend, flat, idct
+from native.List use replicate
+from std.Path use refl
+
+-- A block whose AC coefficients are all 0 has 64 equal samples, those of its DC coefficient alone.
+pub idct-flat : (v : List ℤ) → ac_zero v 63 ≡ true → idct v ≡ replicate 64 (flat (ati v 0))
+idct-flat v zero = rw zero refl
+
+-- No bits stand for the difference 0 (F.2.2.1).
+pub extend-none : (v : ℕ) → extend v 0 ≡ pos 0
+extend-none v = refl

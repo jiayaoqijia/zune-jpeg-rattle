@@ -1,0 +1,15 @@
+{
+  "name": "zune-jpeg-rattle",
+  "owner": {
+    "name": "jiayaoqijia",
+    "url": "https://github.com/jiayaoqijia"
+  },
+  "description": "Use zune-jpeg-rattle, a baseline JPEG decoder for Rattle: coefficient signs, Huffman codes, chroma upsampling and YCbCr to RGB proved, and the marker and scan code tested against the Rust crate zune-jpeg.",
+  "plugins": [
+    {
+      "name": "zune-jpeg-rattle",
+      "source": "./",
+      "description": "Use zune-jpeg-rattle, a baseline JPEG decoder for Rattle: coefficient signs, Huffman codes, chroma upsampling and YCbCr to RGB proved, and the marker and scan code tested against the Rust crate zune-jpeg."
+    }
+  ]
+}

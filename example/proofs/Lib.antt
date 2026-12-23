@@ -1,0 +1,10 @@
+-- Copyright 2026 The zune-jpeg-rattle Authors
+-- SPDX-License-Identifier: GPL-3.0-only
+
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+from Rattle.core.specs.Lemmas.Auto use auto
+from Rattle.jpeg_math.specs.Lemmas.Blocks use idct-flat
+
+pub ruleset default_tactic = (auto, idct-flat)

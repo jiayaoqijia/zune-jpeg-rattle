@@ -1,0 +1,36 @@
+bug	package	verdict	counts	why
+extend forgets the minus one	jpeg_math	refused	yes	open goal returns of extend
+extend takes 17 bits	jpeg_math	refused	yes	open goal returns of extend
+extend tests the wrong half	jpeg_math	refused	yes	open goal returns of extend
+canonical lets a length fill its codes	jpeg_math	refused	yes	open goal loop-j-init of canonical
+canonical does not double	jpeg_math	refused	yes	open goal loop-l-preserved of canonical
+canonical takes 17 lengths	jpeg_math	refused	yes	open goal loop-l-init of canonical
+widen uses the right sample for the even one	jpeg_math	refused	yes	open goal loop-k-preserved of widen
+widen wraps at the right edge	jpeg_math	refused	yes	open goal loop-k-preserved of widen
+blend rounds with one more	jpeg_math	refused	yes	open goal loop-k-preserved of blend
+red takes the offset of 2^16 wrong	jpeg_math	accepted	no	equivalent: (26345 cr + 68479) / 65536 = (26345 cr + 68480) / 65536 for every cr in 0..255, checked for all 256
+green uses the constant of 2^15 - 1	jpeg_math	refused	yes	open goal returns of ycc_to_rgb
+blue does not clamp at 255	jpeg_math	refused	yes	open goal cast-result-2 of ycc_to_rgb
+green drops below zero to 1	jpeg_math	refused	yes	open goal returns of ycc_to_rgb
+harmless twin: blue clamps another way	jpeg_math	accepted	no	the twin: the same code written otherwise, which must be accepted
+column rounds with 1023	jpeg_math	refused	yes	open goal returns of column
+odd takes 9632 for 9633	jpeg_math	refused	yes	open goal returns of odd
+row shifts the fifth sample by 17	jpeg_math	refused	yes	open goal returns of row
+the DC shortcut rounds with 1023	jpeg_math	refused	yes	open goal returns-then-ac_zero of idct
+always an error: idct reads past the block	jpeg_math	refused	yes	open goal in_bounds-v of idct: 64 < 64
+ac_first steps one place short	jpeg_math	refused	yes	open goal loop-j-preserved of ac_first
+ac_first skips 15 at a run of 16 zeros	jpeg_math	refused	yes	open goal loop-j-preserved of ac_first
+dequantize16 takes the next quantizer	jpeg_math	refused	yes	open goal loop-i-preserved of dequantize16
+dc_first scales the difference	jpeg_math	refused	yes	open goal returns of dc_first; grind_qf: the goal does not follow
+dc_refine adds on a bit of 0	jpeg_math	refused	yes	open goal returns of dc_refine
+corrected takes from a positive coefficient	jpeg_math	refused	yes	open goal returns of corrected
+run_pass stops one zero early	jpeg_math	refused	no	the hand answer of run_pass names a fact that is gone (has no field)
+refine puts the value one place on	jpeg_math	refused	yes	open goal returns of refine
+refine_rest corrects coefficients of 0 too	jpeg_math	refused	yes	open goal loop-f-preserved of refine_rest
+search counts MINCODE without doubling	jpeg_math	refused	yes	open goal loop-l-preserved of search
+lookup_table looks at 8 lengths	jpeg_math	refused	yes	open goal loop-p-preserved of lookup_table
+decode looks up by 7 bits	jpeg_math	refused	no	a type error in the hand answer of decode, not an open goal
+segment_byte keeps the stuffed zero	jpeg_math	refused	yes	open goal returns-then-data-eq0 of segment_byte
+segment_byte stands on the marker	jpeg_math	refused	yes	open goal returns of segment_byte
+pad_row repeats the first sample	jpeg_math	refused	yes	open goal loop-i-init of pad_row
+harmless twin: skip_fill tests 0xFF as above 0xFE	jpeg_math	accepted	no	the twin: the same code written otherwise, which must be accepted
