@@ -1,0 +1,119 @@
+-- Copyright 2026 The zune-jpeg-rattle Authors
+-- SPDX-License-Identifier: GPL-3.0-only
+
+-- What the inverse DCT on eight lanes at once computes, step by step as the code writes it. Only the proofs use this:
+-- the contract of `idct_fast` says it equals `idct` of `Pixels`.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use List, [], drop, pos, take, ℕ, ℤ, ◌++◌, ◌∷◌
+from RattleIntegers.Integer use negsuc
+from Rattle.core.specs.Numbers.Simd use i32 as lane32, u8 as lane8, map, replicate, zip_with
+from Rattle.jpeg_math.specs.Pixels use at, ati, sample
+from native.List use get_or
+
+-- The lane operations: add, subtract, multiply, and a vector of one value.
+abbrev pub Ops : Type 0
+Ops = (ℤ → ℤ → ℤ) × (ℤ → ℤ → ℤ) × (ℤ → ℤ → ℤ) × (ℤ → List ℤ)
+
+-- Those of `Simd<i32, 8>`.
+abbrev pub ops32 : Ops
+ops32 = (lane32.add, lane32.sub, lane32.mul, λ x. replicate 8 x)
+
+abbrev pub vshr : List ℤ → ℤ → List ℤ
+vshr a s = zip_with lane32.shr a (replicate 8 s)
+
+abbrev pub veven_by : Ops → List ℤ → List ℤ → List ℤ → List ℤ → List ℤ → List ℤ × List ℤ × List ℤ × List ℤ
+veven_by o i0 i2 i4 i6 round =
+    let p1 = zip_with o.2 (zip_with o.0 i2 i6) (o.3 (pos 4433)) in
+    let t2 = zip_with o.0 p1 (zip_with o.2 i6 (o.3 (negsuc 15136))) in
+    let t3 = zip_with o.0 p1 (zip_with o.2 i2 (o.3 (pos 6270))) in
+    let t0 = zip_with o.2 (zip_with o.0 i0 i4) (o.3 (pos 8192)) in
+    let t1 = zip_with o.2 (zip_with o.1 i0 i4) (o.3 (pos 8192)) in
+    (zip_with o.0 (zip_with o.0 t0 t3) round, zip_with o.0 (zip_with o.0 t1 t2) round,
+     zip_with o.0 (zip_with o.1 t1 t2) round, zip_with o.0 (zip_with o.1 t0 t3) round)
+
+abbrev pub vodd_by : Ops → List ℤ → List ℤ → List ℤ → List ℤ → List ℤ × List ℤ × List ℤ × List ℤ
+vodd_by o t0 t1 t2 t3 =
+    let p3 = zip_with o.0 t0 t2 in
+    let p4 = zip_with o.0 t1 t3 in
+    let p1 = zip_with o.0 t0 t3 in
+    let p2 = zip_with o.0 t1 t2 in
+    let p5 = zip_with o.2 (zip_with o.0 p3 p4) (o.3 (pos 9633)) in
+    let q1 = zip_with o.0 p5 (zip_with o.2 p1 (o.3 (negsuc 7372))) in
+    let q2 = zip_with o.0 p5 (zip_with o.2 p2 (o.3 (negsuc 20994))) in
+    let q3 = zip_with o.2 p3 (o.3 (negsuc 16068)) in
+    let q4 = zip_with o.2 p4 (o.3 (negsuc 3195)) in
+    (zip_with o.0 (zip_with o.2 t0 (o.3 (pos 2446))) (zip_with o.0 q1 q3),
+     zip_with o.0 (zip_with o.2 t1 (o.3 (pos 16819))) (zip_with o.0 q2 q4),
+     zip_with o.0 (zip_with o.2 t2 (o.3 (pos 25172))) (zip_with o.0 q2 q3),
+     zip_with o.0 (zip_with o.2 t3 (o.3 (pos 12299))) (zip_with o.0 q1 q4))
+
+abbrev pub veven : List ℤ → List ℤ → List ℤ → List ℤ → List ℤ → List ℤ × List ℤ × List ℤ × List ℤ
+veven = veven_by ops32
+
+abbrev pub vodd : List ℤ → List ℤ → List ℤ → List ℤ → List ℤ × List ℤ × List ℤ × List ℤ
+vodd = vodd_by ops32
+
+-- The eight results of a pass, from its even and odd parts, shifted right by s.
+abbrev pub vjoin : Ops → List ℤ × List ℤ × List ℤ × List ℤ → List ℤ × List ℤ × List ℤ × List ℤ → ℤ → List (List ℤ)
+vjoin o e d s =
+    [ vshr (zip_with o.0 e.0 d.3) s, vshr (zip_with o.0 e.1 d.2) s, vshr (zip_with o.0 e.2 d.1) s,
+      vshr (zip_with o.0 e.3 d.0) s, vshr (zip_with o.1 e.3 d.0) s, vshr (zip_with o.1 e.2 d.1) s,
+      vshr (zip_with o.1 e.1 d.2) s, vshr (zip_with o.1 e.0 d.3) s ]
+
+-- A lane clamped to 0 ..= 255, then cast to a byte.
+abbrev pub fin : ℤ → ℕ
+fin x = lane8.from_number (lane32.to_number (lane32.min (lane32.max x (pos 0)) (pos 255)))
+
+-- The same for a vector, as `simd_max`, `simd_min` and `cast` give it.
+abbrev pub vfin : List ℤ → List ℕ
+vfin v = map (λ x. lane8.from_number (lane32.to_number x))
+    (zip_with lane32.min (zip_with lane32.max v (replicate 8 (pos 0))) (replicate 8 (pos 255)))
+
+-- Row k of a block of 64, as `from_slice` loads it.
+abbrev pub vpart : List ℤ → ℕ → ℕ → List ℤ
+vpart v start end = take 8 (drop start (take end v))
+
+-- The first pass: vector k is row k of the result, lane p its column p.
+abbrev pub vcols_by : Ops → List ℤ → List (List ℤ)
+vcols_by o v =
+    vjoin o
+      (veven_by o (vpart v 0 8) (vpart v 16 24) (vpart v 32 40) (vpart v 48 56) (o.3 (pos 1024)))
+      (vodd_by o (vpart v 56 64) (vpart v 40 48) (vpart v 24 32) (vpart v 8 16)) (pos 11)
+
+abbrev pub vcols : List ℤ → List (List ℤ)
+vcols = vcols_by ops32
+
+-- Column c of eight rows, as a vector: lane k is element c of row k.
+abbrev pub lanes_at : List (List ℤ) → ℕ → List ℤ
+lanes_at r c =
+    [ ati (get_or r 0 []) c, ati (get_or r 1 []) c, ati (get_or r 2 []) c, ati (get_or r 3 []) c,
+      ati (get_or r 4 []) c, ati (get_or r 5 []) c, ati (get_or r 6 []) c, ati (get_or r 7 []) c ]
+
+-- The same, then each clamped and cast, for the second pass.
+abbrev pub vjoin8 : Ops → List ℤ × List ℤ × List ℤ × List ℤ → List ℤ × List ℤ × List ℤ × List ℤ → List (List ℕ)
+vjoin8 o e d =
+    [ vfin (vshr (zip_with o.0 e.0 d.3) (pos 18)), vfin (vshr (zip_with o.0 e.1 d.2) (pos 18)),
+      vfin (vshr (zip_with o.0 e.2 d.1) (pos 18)), vfin (vshr (zip_with o.0 e.3 d.0) (pos 18)),
+      vfin (vshr (zip_with o.1 e.3 d.0) (pos 18)), vfin (vshr (zip_with o.1 e.2 d.1) (pos 18)),
+      vfin (vshr (zip_with o.1 e.1 d.2) (pos 18)), vfin (vshr (zip_with o.1 e.0 d.3) (pos 18)) ]
+
+-- The second pass: vector c is column c of the result, lane r its row r, as samples.
+abbrev pub vrows_by : Ops → List (List ℤ) → List (List ℕ)
+vrows_by o c =
+    vjoin8 o
+      (veven_by o (lanes_at c 0) (lanes_at c 2) (lanes_at c 4) (lanes_at c 6) (o.3 (pos 33685504)))
+      (vodd_by o (lanes_at c 7) (lanes_at c 5) (lanes_at c 3) (lanes_at c 1))
+
+abbrev pub vrows : List (List ℤ) → List (List ℕ)
+vrows = vrows_by ops32
+
+-- Lanes r of the first c vectors: the first c samples of row r.
+abbrev pub row_of : List (List ℕ) → ℕ → ℕ → List ℕ
+row_of _ _ zero = []
+row_of y r (suc c) = row_of y r c ++ [ at (get_or y c []) r ]
+
+-- The first r rows of samples, row after row: vector c holds column c.
+abbrev pub transposed : List (List ℕ) → ℕ → List ℕ
+transposed _ zero = []
+transposed y (suc r) = transposed y r ++ row_of y r 8

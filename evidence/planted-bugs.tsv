@@ -34,3 +34,24 @@ segment_byte keeps the stuffed zero	jpeg_math	refused	yes	open goal returns-then
 segment_byte stands on the marker	jpeg_math	refused	yes	open goal returns of segment_byte
 pad_row repeats the first sample	jpeg_math	refused	yes	open goal loop-i-init of pad_row
 harmless twin: skip_fill tests 0xFF as above 0xFE	jpeg_math	accepted	no	the twin: the same code written otherwise, which must be accepted
+even_v takes 6269 for 6270	jpeg_math	refused	yes	open goal returns of even_v: result ≡ veven
+odd_v takes 2445 for 2446	jpeg_math	refused	yes	open goal returns of odd_v: result ≡ vodd
+join8 clamps at 254	jpeg_math	refused	yes	open goal returns of join8: result ≡ vjoin8
+idct_fast writes the block transposed	jpeg_math	refused	yes	the proof of idct_fast fails over values: loop-c.c expected, loop-r.r found
+rgb_row puts red where blue goes	jpeg_math	refused	yes	the proof of rgb_row fails over values: ycc_to_rgb result.0 where result.2 goes
+gray_row leaves the third byte	jpeg_math	refused	yes	the proof of gray_row fails over values: 0 expected at 3i + 2
+ac_zero stops at coefficient 62	jpeg_math	refused	yes	open goal returns of ac_zero: result ≡ ac_zero v 63
+four_bytes lets 0xFF through in the last byte	jpeg_math	refused	yes	open goals returns and returns-then-d-eq254 of four_bytes
+taps adds the near row twice	jpeg_math	refused	no	grind fails in the hand answer of taps, not an open goal
+hv8 rounds the even outputs with 7	jpeg_math	refused	no	a type error in the hand answer of hv8 (replicate 8 7 for replicate 8 8), not an open goal
+pad_row8 starts padding one early	jpeg_math	refused	no	has no field visible in the invariant record, not an open goal
+always an error: idct_fast writes past the block	jpeg_math	refused	yes	open goals of idct_fast: out[64 + c] is past the block for every input; the build must refuse it
+harmless twin: join8 clamps from 255 - 255	jpeg_math	accepted	no	the twin: the same code written otherwise, which must be accepted
+join adds where it takes away	jpeg_math	refused	yes	open goal returns of join: result ≡ vjoin
+pass1 loads row 3 for row 2	jpeg_math	refused	yes	open goal returns of pass1: result ≡ vcols
+pass1 rounds with 1023	jpeg_math	refused	yes	open goal returns of pass1: result ≡ vcols
+lanes_of swaps rows 2 and 3	jpeg_math	refused	yes	open goal returns of lanes_of: result ≡ lanes_at
+hv8 takes the odd outputs two samples on	jpeg_math	refused	no	grind gives up in the hand answer of hv8, not an open goal
+hv_row's scalar path rounds the left with 7	jpeg_math	refused	yes	the proof of hv_row fails over values: 7 where 8 is expected
+widen2 rounds the right with 1	jpeg_math	refused	yes	the proof of widen2 fails over values: 1 where 2 is expected
+blend2 rounds down rows with 1	jpeg_math	refused	yes	open goal loop-k-init of blend2

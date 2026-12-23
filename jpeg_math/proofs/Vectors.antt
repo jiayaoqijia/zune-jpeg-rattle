@@ -1,0 +1,89 @@
+-- Copyright 2026 The zune-jpeg-rattle Authors
+-- SPDX-License-Identifier: GPL-3.0-only
+
+-- The inverse DCT on eight lanes at once gives what the scalar one gives. Once the 64 coefficients are written as a
+-- list of 64 unknowns, both sides compute to the same 64 terms, after each i32 lane operation is read as the
+-- wrapping operation of the scalar spec.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use List, [], ℕ, ℤ, pos, ◌∷◌, ◌≡◌, ◌+◌, ◌*◌, ◌+ℤ◌, ◌-ℤ◌, ◌*ℤ◌, refl
+from Rattle.core.specs.Numbers.Int use wrapped
+from Rattle.core.specs.Numbers.Simd use i32 as lane32
+from Rattle.jpeg_math.specs.Pixels use ati, columns, even, odd, row, rows, sample, shr, wa, wm, ws
+from Rattle.jpeg_math.specs.Vectors use Ops, fin, ops32, transposed, vcols, vcols_by, vrows, vrows_by
+from RattleLanguage.Operators use wrap
+from RattleLanguage.Syntax use IntTy
+from native.List use length, replicate, set
+from std.Path use ap, subst, sym, ◌∙◌
+
+pub gen : ℕ → (ℕ → ℤ) → List ℤ
+gen zero f = []
+gen (suc n) f = f 0 ∷ gen n (λ i. f (suc i))
+
+-- A list of n elements is the list of its n elements.
+pub eta : (l : List ℤ) (n : ℕ) → length l ≡ n → l ≡ gen n (λ i. ati l i)
+unfolding gen
+eta [] zero e = refl
+eta [] (suc n) e = absurd (omega only e)
+eta (x ∷ xs) zero e = absurd (omega only e)
+eta (x ∷ xs) (suc n) e = ap (λ t. x ∷ t) (eta xs n (omega only e))
+
+pub wrap-i32 : (x : ℤ) → wrap IntTy.i32 x ≡ wrapped 32 x
+wrap-i32 x = grind
+
+-- The lane operations of `Simd<i32, 8>`, written as the scalar spec writes them.
+opsw : Ops
+opsw = (λ a b. wa a b, λ a b. ws a b, λ a b. wm a b, λ x. replicate 8 x)
+
+ops-eq : ops32 ≡ opsw
+unfolding opsw
+ops-eq = λ j. (λ a b. wrap-i32 (a +ℤ b) j, λ a b. wrap-i32 (a -ℤ b) j, λ a b. wrap-i32 (a *ℤ b) j,
+    λ x. replicate 8 x)
+
+abbrev pub out64 : List (List ℕ) → List ℕ
+out64 y = transposed y 8
+
+-- `row` of the spec, with f for `sample`.
+abbrev pub row_by : (ℤ → ℕ) → List ℤ → List ℕ → ℕ → List ℕ
+row_by f v out r =
+    let i = 8 * r in
+    let e = even (ati v i) (ati v (i + 2)) (ati v (i + 4)) (ati v (i + 6)) (pos 33685504) in
+    let o = odd (ati v (i + 7)) (ati v (i + 5)) (ati v (i + 3)) (ati v (i + 1)) in
+    set (set (set (set (set (set (set (set out
+        i (f (shr (wa e.0 o.3) 18)))
+        (i + 1) (f (shr (wa e.1 o.2) 18)))
+        (i + 2) (f (shr (wa e.2 o.1) 18)))
+        (i + 3) (f (shr (wa e.3 o.0) 18)))
+        (i + 4) (f (shr (ws e.3 o.0) 18)))
+        (i + 5) (f (shr (ws e.2 o.1) 18)))
+        (i + 6) (f (shr (ws e.1 o.2) 18)))
+        (i + 7) (f (shr (ws e.0 o.3) 18))
+
+rows_from : (ℤ → ℕ) → List ℤ → List ℕ → List ℕ
+rows_from f v z =
+    row_by f v (row_by f v (row_by f v (row_by f v (row_by f v (row_by f v (row_by f v (row_by f v z 0) 1) 2) 3) 4) 5)
+      6) 7
+
+-- The clamp and cast of the vectors is `sample`.
+pub fin-sample : (x : ℤ) → fin x ≡ sample x
+fin-sample x = grind
+
+fin-eq : fin ≡ sample
+fin-eq = λ j x. fin-sample x j
+
+core : (v : List ℤ)
+    → out64 (vrows_by opsw (vcols_by opsw (gen 64 (λ i. ati v i))))
+      ≡ rows_from fin (columns (gen 64 (λ i. ati v i))) (replicate 64 0)
+unfolding gen replicate rows_from opsw std.List.zip_with std.List.map
+core v = refl
+
+pub vector-idct : (v : List ℤ) → length v ≡ 64 → out64 (vrows (vcols v)) ≡ rows (columns v)
+unfolding rows_from row_by
+vector-idct v h =
+    let w = gen 64 (λ i. ati v i) in
+    let swap : out64 (vrows (vcols w)) ≡ out64 (vrows_by opsw (vcols_by opsw w)) =
+      ap (λ o. out64 (vrows_by o (vcols_by o w))) ops-eq in
+    let back : rows_from fin (columns v) (replicate 64 0) ≡ rows (columns v) =
+      ap (λ f. rows_from f (columns v) (replicate 64 0)) fin-eq in
+    subst (λ u. out64 (vrows (vcols u)) ≡ rows_from fin (columns u) (replicate 64 0)) (sym (eta v 64 h)) (swap ∙ core v)
+      ∙ back

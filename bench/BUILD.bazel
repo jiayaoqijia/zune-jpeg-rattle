@@ -7,4 +7,5 @@ rattle_binary(
         "//zune_jpeg",
     ],
     o3 = True,
+    whole_program = True,
 )

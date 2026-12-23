@@ -55,7 +55,7 @@
 > 4,712 undamaged ones decode to the same pixels. 781,709 damaged streams gave no panic and no endless loop.
 > **Missing:** lossless and arithmetic-coded images, 12-bit samples, CMYK and YCCK, and outputs other than RGB and
 > gray. The [whole list](#what-is-missing) is below.
-> **Limits:** at most 16384 × 16384 pixels and 100 scans, and it is 3 to 8 times slower than the crate.
+> **Limits:** at most 16384 × 16384 pixels and 100 scans, and it is 1.4 to 3 times slower than the crate.
 
 JPEG keeps a photograph as 8 × 8 blocks of frequencies, quantized and Huffman coded, with the color often kept at half
 the size of the brightness. A progressive file sends those frequencies in several scans, the low ones first and the
@@ -217,11 +217,13 @@ contract says for every input.
 | Part | Functions | Contract |
 |:--|:--|:--|
 | IDCT | `idct`, `column`, `row`, `even`, `odd`, `sample` | `idct v`: 64 copies of `flat (v 0)` when the AC coefficients are 0, else the crate's column pass then row pass, clamped to 0 to 255 |
+| IDCT on eight lanes | `idct_fast`, `pass1`, `pass2`, `even_v`, `odd_v`, `join`, `join8`, `lanes_of`, `ac_zero` | `idct_fast v ≡ idct v`: the same 64 samples, with each pass done on eight columns or rows at once in `Simd<i32, 8>` |
 | Huffman | `canonical`, `lookup_table`, `search`, `decode` | the canonical codes exactly when no length overflows; the lookup table and the slow search together give the one code that the bits start with, its symbol and length |
-| Bytes of a scan | `segment_byte`, `skip_fill` | the next byte, a stuffed zero skipped after 0xFF, fill bytes skipped, and a marker left where it is |
+| Bytes of a scan | `segment_byte`, `skip_fill`, `four_bytes` | the next byte, a stuffed zero skipped after 0xFF, fill bytes skipped, and a marker left where it is; four bytes at once when none of them is 0xFF |
 | Coefficients | `extend`, `ac_first`, `dequantize`, `dequantize16`, `zz`, `get8`, `get16` | EXTEND of F.2.2.1; each run of zeros skipped and each value put at its zigzag place; each coefficient times its quantizer, wrapping as the crate's |
 | Progressive | `dc_first`, `dc_refine`, `corrected`, `run_pass`, `refine`, `refine_rest` | G.1.2.1 and G.1.2.3: the DC difference shifted by `al`; one correction bit for each nonzero coefficient; the new coefficient on the zero after the run |
 | Rows | `pad_row`, `widen`, `blend`, `ycc_to_rgb` | the last visible sample repeated to the padded width; `zune-jpeg`'s fancy upsampling; its 16- and 15-bit fixed-point color |
+| Whole rows of bytes | `pad_row8`, `widen2`, `blend2`, `hv_row`, `taps`, `hv8`, `rgb_row`, `gray_row` | the same on a row at once: padding, fancy upsampling across, down, and both for 2 × 2 sampling with sixteen outputs at a time in `Simd<u16, 8>`, then RGB or gray; a row whose lengths don't fit is left as it was |
 
 Every program that Bazel builds here, which are the example, the tests and the benchmark, is proved to have no
 undefined behaviour, with `zune_jpeg` and every library below it: no read or write out of bounds, and no use of freed or
@@ -253,13 +255,15 @@ Lines, without comments and blank ones:
 
 | Part | Code | Contracts | Specification | Proofs |
 |:--|--:|--:|--:|--:|
-| `jpeg_math` | 434 | 54 | 192 | 326 |
-| `zune_jpeg`, in Rust's dialect | 1,326 | | | |
+| `jpeg_math` | 660 | 96 | 287 | 834 |
+| `zune_jpeg`, in Rust's dialect | 1,483 | | | |
 
 Most goals fell to the default tactic once each loop had its invariant: the output so far is the specification's list
 up to that index. The rest took about thirty short lemmas, most of which step a recursive definition from `n` to `n + 1`, and a
 few answers by hand: that `canonical` may stop at the first length that overflows, that a code found in the table of 9
-bits is the one the slow search would find, and that a refinement pass ends where the spec's does.
+bits is the one the slow search would find, and that a refinement pass ends where the spec's does. The eight-lane IDCT
+and the whole-row functions have their own definitions, in `specs/Vectors.antt`, each lane of which is proved equal
+to the scalar spec once (`proofs/Vectors.antt`), so that the contracts stay those of the scalar functions.
 
 ## Design
 
@@ -375,19 +379,20 @@ damage in another way than the port.
 The [fuzz test](tests/fuzz/src/main.rs) takes the same streams and damages each one to eight ways at once: flipped
 bits, cuts, bytes set, copied or deleted, markers inserted, and a tenth of random bytes after the start marker. It
 decodes each to RGB, to gray and its headers alone. A million rounds gave 781,709 streams, the rest being frames of
-more than 4,000,000 pixels that it skips to stay fast, with no panic and no endless loop, in a minute and a half.
+more than 4,000,000 pixels that it skips to stay fast, with no panic and no endless loop, in under a minute.
 
 ### Planted bugs
 
-21 bugs were planted in `jpeg_math` by [evidence/planted-bugs.sh](evidence/planted-bugs.sh), one build each, with at
-least one in every main function: the IDCT's column and row passes and its DC shortcut, the run and zigzag of AC
-coefficients, dequantization, the DC and AC passes of progressive scans, the Huffman search and lookup table, the bytes
-of a scan, and the padding of rows. The build refused 20. 18 of those show an open goal or a proof that fails over a
-value; in the other two the change broke a proof by hand, once with `has no field` and once with a type error, so they
-don't count. One bug reads `v[64]`, which always fails, and the build refuses it. The last one is a harmless twin, the
-same code spelled another way, and the build accepted it. Each bug and its refusal is in
-[evidence/planted-bugs.tsv](evidence/planted-bugs.tsv), beside 14 earlier ones in `extend`, `canonical`, `widen`,
-`blend` and `ycc_to_rgb`.
+42 bugs were planted in `jpeg_math` by [evidence/planted-bugs.sh](evidence/planted-bugs.sh), one build each, with at
+least one in every main function: the IDCT's column and row passes and its DC shortcut, its eight-lane passes and their
+rounding and clamping, the run and zigzag of AC coefficients, dequantization, the DC and AC passes of progressive
+scans, the Huffman search and lookup table, the bytes of a scan four at a time, the padding of rows, upsampling and the
+conversion of whole rows to RGB and gray. The build refused 40. 34 of those show an open goal or a proof that fails
+over a value; in the other six the change broke a proof by hand, with `has no field`, a type error or a `grind` that
+gives up, so they don't count. Two bugs write or read one block past the end, which always fails, and the build refuses
+both. The last two are harmless twins, the same code spelled another way, and the build accepted them. Each bug and its
+refusal is in [evidence/planted-bugs.tsv](evidence/planted-bugs.tsv), beside 14 earlier ones in `extend`,
+`canonical`, `widen`, `blend` and `ycc_to_rgb`.
 
 ## Benchmarks
 
@@ -398,20 +403,22 @@ processor with AVX2, and the last column lets rustc assume it too.
 
 | Image | This crate | Rust | Rust with AVX2 |
 |:--|--:|--:|--:|
-| baseline 4:2:0 | 6.54 ms | 0.84 ms | **0.81 ms** |
+| baseline 4:2:0 | 2.37 ms | 0.82 ms | **0.81 ms** |
 | baseline 4:2:0, the crate's SIMD paths off | | 1.87 ms | 1.10 ms |
-| progressive 4:2:0 | 9.01 ms | 2.55 ms | **2.46 ms** |
-| progressive 4:2:0, SIMD off | | 3.72 ms | 3.03 ms |
-| gray | 2.42 ms | 0.77 ms | **0.50 ms** |
-| gray, SIMD off | | 1.26 ms | 0.65 ms |
+| progressive 4:2:0 | 4.92 ms | 2.54 ms | **2.31 ms** |
+| progressive 4:2:0, SIMD off | | 3.69 ms | 2.79 ms |
+| gray | 1.05 ms | 0.75 ms | **0.50 ms** |
+| gray, SIMD off | | 1.25 ms | 0.65 ms |
 
-These are the best of 15 runs, on a shared cloud machine (Intel Xeon at 2.20 GHz) that was busy with other builds, so
-the numbers are rough. All give the same pixels. The port is slower everywhere: about 8 times the crate on baseline
-color, which is past the 4 times aimed at, 3.5 times on progressive, and 3 to 5 times on gray. Against the crate's
-scalar paths it is 3.5 to 6 times slower on baseline color. Of the 6.5 ms, the scans take about 1.1, the IDCT and padding
-of the luma plane 1.9, each chroma plane about 1.3, most of it upsampling through the proved functions a row at a time,
-and the conversion to RGB the rest. `bazel-bin/bench/bench DIR` and `cargo run --release -- DIR` in `bench/rust` run
-the two programs; the second writes the images first.
+These are the best of 30 runs, the three programs taking turns, on a shared cloud machine (Intel Xeon at 2.20 GHz)
+that was busy with other builds, so the numbers are rough. All give the same pixels. The port is slower everywhere:
+2.9 times the crate on baseline color, 1.9 to 2.1 times on progressive and 1.4 to 2.1 times on gray. Against the
+crate's scalar paths it is 1.3 to 2.2 times slower on baseline color. The IDCT runs on eight columns, then eight rows,
+at once in `Simd<i32, 8>`, and 2 × 2 upsampling sixteen outputs at once in `Simd<u16, 8>`; both are proved to give
+what the scalar specs give. Each block's samples go straight into a plane of bytes, and each output row is upsampled
+and converted on its own, in slices sized once. Of the 2.4 ms, reading the scans with their IDCT takes about two
+thirds and the upsampling and conversion to RGB the rest. `bazel-bin/bench/bench DIR` and `cargo run --release --
+DIR` in `bench/rust` run the two programs; the second writes the images first.
 
 ## FAQ
 

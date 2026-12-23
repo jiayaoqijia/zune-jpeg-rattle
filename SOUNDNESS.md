@@ -13,6 +13,10 @@ has the details.
 - The IDCT, `idct`, gives the samples of `zune-jpeg`'s scalar integer IDCT: a column pass and a row pass in 32-bit
   wrapping arithmetic with its 13-bit constants and rounding, clamped to 0 to 255, and 64 copies of one value for a
   block whose AC coefficients are all 0.
+- The decoder runs `idct_fast`, which does each pass of the same IDCT on eight columns or rows at once, in vectors
+  of `Simd<i32, 8>`. Its contract is `idct` of the spec, so it gives the same samples for every block. The proof writes
+  the 64 coefficients as 64 unknowns; both sides then compute to the same 64 terms once each lane operation of the
+  vectors is shown to be the wrapping operation of the spec.
 - Huffman decoding: `canonical` gives the canonical codes of Annex C and refuses exactly the tables of more than 16
   lengths or whose codes of some length overflow. `lookup_table` and `decode` give, for any 16 bits, the symbol and
   length of the one code of the table that they start with, as F.2.2.3 decodes it, or 0 when none does.
@@ -28,6 +32,10 @@ has the details.
   upsampling, and `ycc_to_rgb` its 16- and 15-bit fixed-point conversion to RGB. The specs write the shifts of negative
   numbers with an offset that keeps every step a natural number; that this equals the crate's formula for all 2^24
   inputs was checked by a program, not proved.
+- Whole rows: `pad_row8`, `widen2`, `blend2`, `hv_row`, `rgb_row` and `gray_row` give, for a row of bytes, exactly the
+  padding, upsampling and color of the functions above, element by element, or leave the output as it was when the
+  lengths don't fit. `hv_row` computes sixteen outputs at a time in `Simd<u16, 8>`, and each lane is proved to be the
+  spec's value. `four_bytes` reads four bytes of a scan at once, and only when none of them is 0xFF.
 
 **Every program that Bazel builds here has no undefined behaviour, whatever its input.** Those are the ones in
 `example`, `tests/vector_test` and `bench`. None reads or writes out of bounds, or uses freed or uninitialised memory.

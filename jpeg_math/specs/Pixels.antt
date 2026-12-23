@@ -55,6 +55,10 @@ abbrev pub blended : List ℕ → List ℕ → ℕ → ℕ → ℕ → List ℕ
 blended _ _ _ _ zero = []
 blended d n r s (suc k) = blended d n r s k ++ [ (3 * at d k + at n k + r) / 2 ^ s ]
 
+-- Three times a sample plus the sample of the near row: an output of `blended` with no rounding and no shift.
+abbrev pub tap : List ℕ → List ℕ → ℕ → ℕ
+tap d n i = 3 * at d i + at n i
+
 -- YCbCr to RGB as `zune-jpeg` computes it, in 16- and 15-bit fixed point:
 --   r = y + (cr - 128) + ((26345 (cr - 128) + 32768) >> 16)
 --   g = y - ((23401 (cr - 128) + 11277 (cb - 128) + 16383) >> 15)
@@ -307,3 +311,22 @@ segment_byte d p =
 abbrev pub padded : List ℕ → ℕ → ℕ → List ℕ
 padded r v zero = []
 padded r v (suc n) = padded r v n ++ [ cond (ltb n v) (at r n) (at r (v - 1)) ]
+
+-- ---- Rows of output
+
+-- Three bytes a pixel, red, green and blue, of n pixels of YCbCr.
+abbrev pub rgb_of : List ℕ → List ℕ → List ℕ → ℕ → List ℕ
+rgb_of _ _ _ zero = []
+rgb_of y b r (suc k) = rgb_of y b r k ++ [ red (at y k) (at r k), green (at y k) (at b k) (at r k), blue (at y k) (at b k) ]
+
+-- Three bytes a pixel of n pixels of gray, each its value.
+abbrev pub gray_of : List ℕ → ℕ → List ℕ
+gray_of _ zero = []
+gray_of y (suc k) = gray_of y k ++ [ at y k, at y k, at y k ]
+
+-- The next four bytes of a segment at once, when all four are in the data and none is 0xFF.
+abbrev pub four_bytes : List ℕ → ℕ → Option ℕ
+four_bytes d p =
+    cond (leb (p + 4) (length d) && not (eqb (at d p) 255) && not (eqb (at d (p + 1)) 255)
+            && not (eqb (at d (p + 2)) 255) && not (eqb (at d (p + 3)) 255))
+        (Some (at d p * 16777216 + at d (p + 1) * 65536 + at d (p + 2) * 256 + at d (p + 3))) None

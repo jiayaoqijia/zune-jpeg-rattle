@@ -3,6 +3,8 @@
 from RattleGenerated.Prelude use ThisTarget
 mod proofs ⦃this_target : ThisTarget⦄ where
 
+pub mod Vectors
+
 from Prim.Native.Nat use suc, zero
 from RattleGenerated.Prelude use
     Bool, List, [], cond, eqb, false, leb, length, ltb, min, true, ℕ, ◌%◌, ◌&&◌, ◌*◌, ◌+◌, ◌++◌, ◌-◌, ◌/◌, ◌<◌,
@@ -15,8 +17,20 @@ from Rattle.jpeg_math.specs.Pixels use
     padded, valid, valptr, widened, wm, zz
 from Rattle.jpeg_math.specs.Pixels use
     ac_zero as zero_upto, refine_rest as rest_of, search as search_from, skip_fill as skip_from
-from Rattle.core.specs.Lemmas.Unsafe.Elements use at_back, at_front
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_back, at_front, written_next, take_at
+from native.List use get_elem?-eq-get_or
+from Rattle.core.specs.Lemmas.Numbers.Simd use lanes, get_or-zip_with
+from native.List use get_or-map
+from Rattle.jpeg_math.specs.Pixels use rgb_of, gray_of, red, green, blue, tap
+from native.List use take, drop, length-set, get_or-replicate, replicate
+from std.List use zip_with
+from Rattle.jpeg_math.crate.proofs.Vectors use out64, vector-idct
+from Rattle.jpeg_math.specs.Vectors use vcols, vrows, row_of, transposed
+from Rattle.jpeg_math.crate.needs use
+    idct_fast-returns-goal, idct_fast-loop-c-preserved-goal, ac_zero-returns-then-v-ne0-goal, taps-returns-goal, hv8-returns-clause-even-goal,
+    hv8-returns-clause-odd-goal, hv_row-loop-j-preserved-goal, hv_row-loop-k-preserved-goal, widen2-loop-k-preserved-goal, rgb_row-loop-i-preserved-goal, gray_row-loop-i-preserved-goal
 from RattleGenerated.Prelude use Option, Some, ℤ, pos
+from RattleIntegers.Integer use negsuc
 from native.List use elements, get_elem?, get_or, lengths, set
 from native.Nat use div-div-eq-div-mul, mul-div_cancel, pow-add, pow-le-pow_right
 from std.List use append-nil, append_assoc
@@ -130,6 +144,413 @@ skip_from-stop d i (suc n) h = rw h refl
 pub padded-next : (r : List ℕ) (v n : ℕ) → padded r v (n + 1) ≡ padded r v n ++ [ cond (ltb n v) (at r n) (at r (v - 1)) ]
 padded-next r v n = let q0 : n + 1 ≡ suc n = omega in ap (λ j. padded r v j) q0
 
+pub rgb_of-next : (y b r : List ℕ) (k : ℕ)
+    → rgb_of y b r (k + 1)
+      ≡ rgb_of y b r k ++ [ red (at y k) (at r k), green (at y k) (at b k) (at r k), blue (at y k) (at b k) ]
+rgb_of-next y b r k = let q : k + 1 ≡ suc k = omega in ap (λ j. rgb_of y b r j) q
+
+pub gray_of-next : (y : List ℕ) (k : ℕ) → gray_of y (k + 1) ≡ gray_of y k ++ [ at y k, at y k, at y k ]
+gray_of-next y k = let q : k + 1 ≡ suc k = omega in ap (λ j. gray_of y j) q
+
+-- A list is its own first `length` elements.
+pub take-whole : {A : Type 0} (l : List A) (m : ℕ) → length l ≡ m → take m l ≡ l
+take-whole [] zero e = refl
+take-whole [] (suc m) e = refl
+take-whole (x ∷ xs) zero e = absurd (omega only e)
+take-whole (x ∷ xs) (suc m) e = ap (λ r. x ∷ r) (take-whole xs m (omega only e))
+
+-- A block with a nonzero coefficient k is not zero up to any later one.
+pub zero_upto-stays : (v : List ℤ) (k m : ℕ) → zero_upto v k ≡ false → k ≤ m → zero_upto v m ≡ false
+zero_upto-stays v k zero bad le = let z : k ≡ zero = omega in cc (bad, ap (zero_upto v) z)
+zero_upto-stays v k (suc m) bad le =
+    let cases : (k ≤ m) ⊎ (k ≡ suc m) = omega in
+    elim cases [
+      inl below ↦ rw (zero_upto-stays v k m bad below) refl
+    | inr same ↦ sym (ap (zero_upto v) same) ∙ bad
+    ]
+
+pub read-at : (xs : List ℕ) (i v : ℕ) → get_elem? xs i ≡ Some v → at xs i ≡ v
+unfolding get_elem? get_or
+read-at [] i v h = cc h
+read-at (x ∷ xs) zero v h = cc h
+read-at (x ∷ xs) (suc i) v h = read-at xs i v h
+
+-- Two or three elements written one after another at the end of a prefix extend it by them.
+pub step2 : (out w : List ℕ) (i a b : ℕ) → i + 2 ≤ length out → take i out ≡ w
+    → take (i + 2) (set (set out i a) (i + 1) b) ≡ w ++ [ a, b ]
+step2 out w i a b le e =
+    let two : i + 2 ≡ (i + 1) + 1 = omega in
+    let ls = length-set out i a in
+    ap (λ j. take j (set (set out i a) (i + 1) b)) two
+    ∙ written_next (set out i a) (i + 1) b (omega only (ls, le))
+    ∙ ap (λ t. t ++ [ b ]) (written_next out i a (omega only le) ∙ ap (λ t. t ++ [ a ]) e)
+    ∙ append_assoc w [ a ] [ b ]
+
+pub step3 : (out w : List ℕ) (i a b c : ℕ) → i + 3 ≤ length out → take i out ≡ w
+    → take (i + 3) (set (set (set out i a) (i + 1) b) (i + 2) c) ≡ w ++ [ a, b, c ]
+step3 out w i a b c le e =
+    let three : i + 3 ≡ (i + 2) + 1 = omega in
+    let l1 = length-set out i a in
+    let l2 = length-set (set out i a) (i + 1) b in
+    ap (λ j. take j (set (set (set out i a) (i + 1) b) (i + 2) c)) three
+    ∙ written_next (set (set out i a) (i + 1) b) (i + 2) c (omega only (l1, l2, le))
+    ∙ ap (λ t. t ++ [ c ]) (step2 out w i a b (omega only le) e)
+    ∙ append_assoc w [ a, b ] [ c ]
+
+-- A row padded from v on is the row itself up to v.
+pub padded-take : (r : List ℕ) (v m : ℕ) → m ≤ v → m ≤ length r → padded r v m ≡ take m r
+padded-take r v zero le lr = refl
+padded-take r v (suc m) le lr =
+    let prev = padded-take r v m (omega only le) (omega only lr) in
+    let inside : ltb m v ≡ true = grind only (le) in
+    let found = get_elem?-eq-get_or r 0 {n = m} (omega only lr) in
+    rw (inside, prev) (sym (take_at r m found))
+
+pub row_of-next : (y : List (List ℕ)) (r c : ℕ) → row_of y r (c + 1) ≡ row_of y r c ++ [ at (get_or y c []) r ]
+row_of-next y r c = let q : c + 1 ≡ suc c = omega in ap (λ j. row_of y r j) q
+
+pub transposed-next : (y : List (List ℕ)) (r : ℕ) → transposed y (r + 1) ≡ transposed y r ++ row_of y r 8
+transposed-next y r = let q : r + 1 ≡ suc r = omega in ap (λ j. transposed y j) q
+
+-- An element read is the element.
+pub read-or : {A : Type 0} (xs : List A) (i : ℕ) (v d : A) → get_elem? xs i ≡ Some v → get_or xs i d ≡ v
+unfolding get_elem? get_or
+read-or [] i v d h = cc h
+read-or (x ∷ xs) zero v d h = cc h
+read-or (x ∷ xs) (suc i) v d h = read-or xs i v d h
+
+pub length-blended : (d n : List ℕ) (r s k : ℕ) → length (blended d n r s k) ≡ k
+length-blended d n r s zero = refl
+length-blended d n r s (suc k) = grind (length-blended d n r s k, lengths)
+
+pub at-blended : (d n : List ℕ) (k i : ℕ) → i < k → at (blended d n 0 0 k) i ≡ tap d n i
+at-blended d n zero i h = absurd (omega only h)
+at-blended d n (suc k) i h =
+    let cases : (i < k) ⊎ (i ≡ k) = omega in
+    elim cases [
+      inl lt ↦ grind (elements, at-blended d n k i lt, length-blended d n 0 0 k)
+    | inr same ↦ grind (elements, length-blended d n 0 0 k, same)
+    ]
+
+-- An element of a list of bytes, or the 0 past its end, is below 256.
+pub byte-at : (l : List ℕ) (i : ℕ) → ((index item : ℕ) → get_elem? l index ≡ Some item → item < 2 ^ 8) → at l i < 2 ^ 8
+byte-at l i each =
+    let cases : (i < length l) ⊎ (length l ≤ i) = omega in
+    elim cases [
+      inl inside ↦ each i (at l i) (get_elem?-eq-get_or l 0 inside)
+    | inr past ↦ grind (elements, past)
+    ]
+
+-- Lane i of a vector operation.
+pub lane2 : (f : ℕ → ℕ → ℕ) (a b : List ℕ) (i : ℕ) → i < length a → i < length b
+    → at (zip_with f a b) i ≡ f (at a i) (at b i)
+lane2 f a b i ha hb = get_or-zip_with f a b i 0 0 0 ha hb
+
+pub lt8 : (n i : ℕ) → n ≡ 8 → i < 8 → i < n
+lt8 n i e h = omega
+
+pub lane-rep : (x i : ℕ) → i < 8 → at (replicate 8 x) i ≡ x
+lane-rep x i h = get_or-replicate x 0 {i = i} 8 h
+
+-- Element i of eight elements loaded from p on.
+pub window : (d s r : List ℕ) (p i : ℕ) → i < 8 → p + 8 ≤ length d → r ≡ take 8 s
+    → s ≡ drop p (take (p + 8) d) → at r i ≡ at d (p + i)
+window d s r p i h1 h2 er es = rw (er, es) (grind (elements))
+
+pub taps-returns {𝓁} : taps-returns-goal {𝓁}
+taps-returns known i below =
+    let d = known.args.d.now in
+    let nr = known.args.near.now in
+    let p = known.args.p in
+    let s1 = ap (λ l. at l i) known.add.ensures.value
+      ∙ lane2 (λ x y. (x + y) % 2 ^ 16) known.mul.result known.cast-b.result i
+          (lt8 _ i known.mul.range-length below) (lt8 _ i known.cast-b.range-length below) in
+    let s2 = ap (λ l. at l i) known.mul.ensures.value
+      ∙ lane2 (λ x y. x * y % 2 ^ 16) known.splat.result known.cast-a.result i
+          (lt8 _ i known.splat.range-length below) (lt8 _ i known.cast-a.range-length below) in
+    let s3 = ap (λ l. at l i) known.splat.ensures.value ∙ lane-rep 3 i below in
+    let s4 = ap (λ l. at l i) known.cast-a.ensures.value ∙ get_or-map known.from_slice.result 0 i _ in
+    let s5 = window d known.index.result.now known.from_slice.result p i below known.requires.in_d
+      known.from_slice.ensures.value known.index.ensures.value in
+    let s6 = ap (λ l. at l i) known.cast-b.ensures.value ∙ get_or-map known.from_slice-2.result 0 i _ in
+    let s7 = window nr known.index-2.result.now known.from_slice-2.result p i below known.requires.in_near
+      known.from_slice-2.ensures.value known.index-2.ensures.value in
+    let b1 = byte-at d (p + i) known.ranges.d-items in
+    let b2 = byte-at nr (p + i) known.ranges.near-items in
+    grind only (s1, s2, s3, s4, s5, s6, s7, b1, b2)
+
+pub hv8-returns-clause-even {𝓁} : hv8-returns-clause-even-goal {𝓁}
+hv8-returns-clause-even known i below =
+    let d = known.args.d.now in
+    let nr = known.args.near.now in
+    let k = known.args.k in
+    let t0 = known.taps.ensures.value i below in
+    let t1 = known.taps-2.ensures.value i below in
+    let m = ap (λ l. at l i) known.mul-c.ensures.value
+      ∙ lane2 (λ x y. x * y % 2 ^ 16) known.splat.result known.taps.result i
+          (lt8 _ i known.splat.range-length below) (lt8 _ i known.taps.range-length below) in
+    let r3 = ap (λ l. at l i) known.splat.ensures.value ∙ lane-rep 3 i below in
+    let a1 = ap (λ l. at l i) known.add.ensures.value
+      ∙ lane2 (λ x y. (x + y) % 2 ^ 16) known.mul-c.result known.taps-2.result i
+          (lt8 _ i known.mul-c.range-length below) (lt8 _ i known.taps-2.range-length below) in
+    let a2 = ap (λ l. at l i) known.add-2.ensures.value
+      ∙ lane2 (λ x y. (x + y) % 2 ^ 16) known.add.result known.splat-2.result i
+          (lt8 _ i known.add.range-length below) (lt8 _ i known.splat-2.range-length below) in
+    let r8 = ap (λ l. at l i) known.splat-2.ensures.value ∙ lane-rep 8 i below in
+    let sh = ap (λ l. at l i) known.shr.ensures.value
+      ∙ lane2 (λ x y. x / 2 ^ (y % 16)) known.add-2.result known.splat-3.result i
+          (lt8 _ i known.add-2.range-length below) (lt8 _ i known.splat-3.range-length below) in
+    let r4 = ap (λ l. at l i) known.splat-3.ensures.value ∙ lane-rep 4 i below in
+    let ta = ap (λ l. at l i) known.to_array-even.ensures.value in
+    let b0 = byte-at d (k + i) known.ranges.d-items in
+    let b1 = byte-at nr (k + i) known.ranges.near-items in
+    let b2 = byte-at d (k - 1 + i) known.ranges.d-items in
+    let b3 = byte-at nr (k - 1 + i) known.ranges.near-items in
+    let o : k - 1 + i ≡ k + i - 1 = omega only (known.requires.unnamed-1) in
+    grind only (t0, t1, m, r3, a1, a2, r8, sh, r4, ta, b0, b1, b2, b3, o)
+
+pub hv8-returns-clause-odd {𝓁} : hv8-returns-clause-odd-goal {𝓁}
+hv8-returns-clause-odd known i below =
+    let d = known.args.d.now in
+    let nr = known.args.near.now in
+    let k = known.args.k in
+    let t0 = known.taps.ensures.value i below in
+    let t1 = known.taps-3.ensures.value i below in
+    let m = ap (λ l. at l i) known.mul-c.ensures.value
+      ∙ lane2 (λ x y. x * y % 2 ^ 16) known.splat.result known.taps.result i
+          (lt8 _ i known.splat.range-length below) (lt8 _ i known.taps.range-length below) in
+    let r3 = ap (λ l. at l i) known.splat.ensures.value ∙ lane-rep 3 i below in
+    let a1 = ap (λ l. at l i) known.add-3.ensures.value
+      ∙ lane2 (λ x y. (x + y) % 2 ^ 16) known.mul-c.result known.taps-3.result i
+          (lt8 _ i known.mul-c.range-length below) (lt8 _ i known.taps-3.range-length below) in
+    let a2 = ap (λ l. at l i) known.add-4.ensures.value
+      ∙ lane2 (λ x y. (x + y) % 2 ^ 16) known.add-3.result known.splat-4.result i
+          (lt8 _ i known.add-3.range-length below) (lt8 _ i known.splat-4.range-length below) in
+    let r7 = ap (λ l. at l i) known.splat-4.ensures.value ∙ lane-rep 7 i below in
+    let sh = ap (λ l. at l i) known.shr-2.ensures.value
+      ∙ lane2 (λ x y. x / 2 ^ (y % 16)) known.add-4.result known.splat-5.result i
+          (lt8 _ i known.add-4.range-length below) (lt8 _ i known.splat-5.range-length below) in
+    let r4 = ap (λ l. at l i) known.splat-5.ensures.value ∙ lane-rep 4 i below in
+    let ta = ap (λ l. at l i) known.to_array-odd.ensures.value in
+    let b0 = byte-at d (k + i) known.ranges.d-items in
+    let b1 = byte-at nr (k + i) known.ranges.near-items in
+    let b2 = byte-at d (k + 1 + i) known.ranges.d-items in
+    let b3 = byte-at nr (k + 1 + i) known.ranges.near-items in
+    let o : k + 1 + i ≡ k + i + 1 = omega in
+    grind only (t0, t1, m, r3, a1, a2, r7, sh, r4, ta, b0, b1, b2, b3, o)
+
+-- One step of `hv_row`: two outputs for sample m.
+pub hv-step : (d nr out : List ℕ) (n m a b : ℕ) → m < n → length out ≡ 2 * n
+    → take (2 * m) out ≡ widened (blended d nr 0 0 n) 4 8 7 m
+    → a ≡ (3 * tap d nr m + tap d nr (m - 1) + 8) / 16
+    → b ≡ (3 * tap d nr m + tap d nr (min (m + 1) (n - 1)) + 7) / 16
+    → take (2 * (m + 1)) (set (set out (2 * m) a) ((2 * m) + 1) b) ≡ widened (blended d nr 0 0 n) 4 8 7 (m + 1)
+hv-step d nr out n m a b lt lo e ea eb =
+    let tw = blended d nr 0 0 n in
+    let s = step2 out (widened tw 4 8 7 m) (2 * m) a b (omega only (lt, lo)) e in
+    let q : 2 * (m + 1) ≡ (2 * m) + 2 = omega in
+    let lT = length-blended d nr 0 0 n in
+    let t0 = at-blended d nr n m lt in
+    let t1 = at-blended d nr n (m - 1) (omega only (lt)) in
+    let t2 = at-blended d nr n (min (m + 1) (n - 1)) (grind only (lt)) in
+    ap (λ j. take j (set (set out (2 * m) a) ((2 * m) + 1) b)) q ∙ s
+      ∙ cc (widened-next tw 4 8 7 m, ea, eb, t0, t1, t2, lT)
+
+pub hv_row-loop-j-preserved {𝓁} : hv_row-loop-j-preserved-goal {𝓁}
+hv_row-loop-j-preserved known =
+    let inv = known.loop-j.invariant in
+    let d = known.args.d.now in
+    let nr = known.args.near.now in
+    let n = known.len-n.result in
+    let k = known.loop-k.k in
+    let j = known.loop-j.j in
+    let out = known.loop-j.out in
+    let h = known.hv8-h.result in
+    let v0 = known.element-h-field-0.value in
+    let v1 = known.element-h-field-1.value in
+    let test = known.loop-j-test.is in
+    let ea = sym (read-at h.0 j v0 known.element-h-field-0.is) ∙ inv.7 j test in
+    let mm : min ((k + j) + 1) (n - 1) ≡ k + j + 1 = grind only (inv.2, test) in
+    let eb = sym (read-at h.1 j v1 known.element-h-field-1.is) ∙ inv.8 j test
+      ∙ ap (λ x. (3 * tap d nr (k + j) + tap d nr x + 7) / 16) (sym mm) in
+    let st = hv-step d nr out n (k + j) v0 v1 (omega only (inv.2, test)) inv.4 inv.6 ea eb in
+    let e : k + known.j.result ≡ (k + j) + 1 = omega only (known.j.is) in
+    let l1 = length-set out (2 * (k + j)) v0 in
+    let l2 = length-set (set out (2 * (k + j)) v0) ((2 * (k + j)) + 1) v1 in
+    ( omega only (test, known.j.is), inv.1, inv.2, inv.3, l2 ∙ l1 ∙ inv.4, inv.5
+    , ap (λ x. take (2 * x) (set (set out (2 * (k + j)) v0) ((2 * (k + j)) + 1) v1)) e ∙ st
+      ∙ ap (λ x. widened (blended d nr 0 0 n) 4 8 7 x) (sym e)
+    , inv.7, inv.8 )
+
+pub hv_row-loop-k-preserved {𝓁} : hv_row-loop-k-preserved-goal {𝓁}
+hv_row-loop-k-preserved known =
+    let inv = known.loop-k.invariant in
+    let d = known.args.d.now in
+    let nr = known.args.near.now in
+    let n = known.len-n.result in
+    let k = known.loop-k.k in
+    let after = known.after-if-k-ge1 in
+    elim after.branch [
+      inl way ↦
+        let ij = way.loop-j.invariant in
+        let j8 : way.loop-j.j ≡ 8 = omega only (ij.0, way.loop-j-test.is) in
+        let e : after.k ≡ k + way.loop-j.j = way.k-is ∙ way.k.is ∙ ap (λ x. k + x) (sym j8) in
+        ( omega only (e, j8, ij.2), inv.1, ap length way.out-is ∙ ij.4, inv.3
+        , ap (λ x. take (2 * x) after.out) e ∙ ap (λ o. take (2 * (k + way.loop-j.j)) o) way.out-is ∙ ij.6
+          ∙ ap (λ x. widened (blended d nr 0 0 n) 4 8 7 x) (sym e) )
+    | inr way ↦
+        let test = known.loop-k-test.is in
+        let lv : way.if-k-gt0.l ≡ k - 1 =
+          elim way.if-k-gt0.branch [ inl w ↦ w.l-is ∙ w.l.is | inr w ↦ w.l-is ∙ omega only (w.if-k-gt0.is) ] in
+        let rv : way.if-k-n-else-k-ge1.r ≡ min (k + 1) (n - 1) =
+          elim way.if-k-n-else-k-ge1.branch [
+            inl w ↦ grind only (w.r-is, w.r.is, w.if-k-n-else-k-ge1.is)
+          | inr w ↦ grind only (w.r-is, w.r.is, w.if-k-n-else-k-ge1.is, test)
+          ] in
+        let c0 = read-at d k way.element-d.value way.element-d.is in
+        let c1 = read-at nr k way.element-near.value way.element-near.is in
+        let l0 = read-at d way.if-k-gt0.l way.element-d-2.value way.element-d-2.is in
+        let l1 = read-at nr way.if-k-gt0.l way.element-near-2.value way.element-near-2.is in
+        let r0 = read-at d way.if-k-n-else-k-ge1.r way.element-d-3.value way.element-d-3.is in
+        let r1 = read-at nr way.if-k-n-else-k-ge1.r way.element-near-3.value way.element-near-3.is in
+        let ca = (((3 * way.c.result) + way.left.result) + 8) / (2 ^ 4) in
+        let cb = (((3 * way.c.result) + way.right.result) + 7) / (2 ^ 4) in
+        let ea : ca ≡ (3 * tap d nr k + tap d nr (k - 1) + 8) / 16 =
+          grind only (way.c.is, way.left.is, c0, c1, l0, l1, lv) in
+        let eb : cb ≡ (3 * tap d nr k + tap d nr (min (k + 1) (n - 1)) + 7) / 16 =
+          grind only (way.c.is, way.right.is, c0, c1, r0, r1, rv) in
+        let st = hv-step d nr known.loop-k.out n k ca cb test inv.2 inv.4 ea eb in
+        let e : after.k ≡ k + 1 = way.k-is ∙ way.k.is in
+        let ls1 = length-set known.loop-k.out (2 * k) ca in
+        let ls2 = length-set (set known.loop-k.out (2 * k) ca) ((2 * k) + 1) cb in
+        ( omega only (e, test), inv.1, ap length way.out-is ∙ ls2 ∙ ls1 ∙ inv.2, inv.3
+        , ap (λ x. take (2 * x) after.out) e ∙ ap (λ o. take (2 * (k + 1)) o) way.out-is ∙ st
+          ∙ ap (λ x. widened (blended d nr 0 0 n) 4 8 7 x) (sym e) )
+    ]
+
+-- Only 0 has magnitude 0.
+pub nonzero-magnitude : (x : ℤ) → ¬ (x ≡ pos 0) → is_zero x ≡ false
+nonzero-magnitude (pos zero) h = absurd (h refl)
+nonzero-magnitude (pos (suc n)) h = grind
+nonzero-magnitude (negsuc n) h = grind
+
+pub ac_zero-returns-then-v-ne0 {𝓁} : ac_zero-returns-then-v-ne0-goal {𝓁}
+ac_zero-returns-then-v-ne0 known =
+    let inv = known.loop-k.invariant in
+    let v = known.args.v.now in
+    let k = known.loop-k.k in
+    let x = read-ati v k known.element-v.value known.element-v.is in
+    let nz : is_zero (ati v k) ≡ false = ap is_zero x ∙ nonzero-magnitude known.element-v.value known.if-v-ne0.is in
+    let here : zero_upto v k ≡ false = rw (zero_upto-at v k inv.0, nz) (grind_qf) in
+    sym (zero_upto-stays v k 63 here (omega only (known.loop-k-test.is)))
+
+pub idct_fast-loop-c-preserved {𝓁} : idct_fast-loop-c-preserved-goal {𝓁}
+idct_fast-loop-c-preserved known =
+    let inv = known.loop-c.invariant in
+    let y = known.pass2-y.result in
+    let r = known.loop-r.r in
+    let c = known.loop-c.c in
+    let out = known.loop-c.out in
+    let v = known.element-y-2.value in
+    let g0 = read-or y c known.element-y.value [] known.element-y.is in
+    let g1 = read-at known.element-y.value r v known.element-y-2.is in
+    let at-eq : at (get_or y c []) r ≡ v = ap (λ l. at l r) g0 ∙ g1 in
+    let w = written_next out ((8 * r) + c) v (omega only (inv.2, known.loop-c-test.is, known.loop-r-test.is)) in
+    let e : (8 * r) + known.c.result ≡ ((8 * r) + c) + 1 = omega only (known.c.is) in
+    ( omega only (known.loop-c-test.is, known.c.is), inv.1, length-set out ((8 * r) + c) v ∙ inv.2
+    , ap (λ x. take x (set out ((8 * r) + c) v)) e ∙ w ∙ ap (λ t. t ++ [ v ]) inv.3
+      ∙ append_assoc (transposed y r) (row_of y r c) [ v ]
+      ∙ ap (λ t. transposed y r ++ t) (sym (row_of-next y r c ∙ ap (λ x. row_of y r c ++ [ x ]) at-eq))
+      ∙ ap (λ x. transposed y r ++ row_of y r x) (sym known.c.is) )
+
+pub idct_fast-returns {𝓁} : idct_fast-returns-goal {𝓁}
+idct_fast-returns known =
+    let v = known.args.v.now in
+    let z : zero_upto v 63 ≡ false = sym known.ac_zero.ensures.value ∙ known.if-ac_zero.is in
+    let inv = known.loop-r.invariant in
+    let out = known.loop-r.out in
+    let yv = known.pass2-y.result in
+    let r8 : known.loop-r.r ≡ 8 = omega only (inv.0, known.loop-r-test.is) in
+    let q : 64 ≡ 8 * known.loop-r.r = omega only (r8) in
+    let t : out ≡ transposed yv 8 =
+      sym (take-whole out 64 inv.1) ∙ ap (λ x. take x out) q ∙ inv.2 ∙ ap (λ x. transposed yv x) r8 in
+    let y : yv ≡ vrows (vcols v) = known.pass2-y.ensures.value ∙ ap vrows known.pass1.ensures.value in
+    let s : out ≡ out64 (vrows (vcols v)) = t ∙ ap (λ w. transposed w 8) y in
+    rw z (s ∙ vector-idct v known.ranges.v-length)
+
+pub widen2-loop-k-preserved {𝓁} : widen2-loop-k-preserved-goal {𝓁}
+widen2-loop-k-preserved known =
+    let inv = known.loop-k.invariant in
+    let d = known.args.d.now in
+    let k = known.loop-k.k in
+    let out = known.loop-k.out in
+    let a0 = read-at d k known.element-d.value known.element-d.is in
+    let a1 = read-at d known.if-k-gt0.value known.element-d-2.value known.element-d-2.is in
+    let a2 = read-at d known.if-k-n.value known.element-d-3.value known.element-d-3.is in
+    let li : known.if-k-gt0.value ≡ k - 1 =
+      elim known.if-k-gt0.branch [ inl w ↦ w.value-is | inr w ↦ w.value-is ∙ omega only (w.if-k-gt0.is) ] in
+    let ri : known.if-k-n.value ≡ min (k + 1) (length d - 1) =
+      elim known.if-k-n.branch [
+        inl w ↦ grind only (w.value-is, w.if-k-n.is, inv.1, known.len-n.ensures.value)
+      | inr w ↦ grind only (w.value-is, w.if-k-n.is, inv.1, known.len-n.ensures.value, known.loop-k-test.is)
+      ] in
+    let la = (((known.c.result + known.left.result) + 1) / (2 ^ 2)) in
+    let lb = (((known.c.result + known.right.result) + 2) / (2 ^ 2)) in
+    let s = step2 out (widened d 2 1 2 k) (2 * k) la lb
+      (omega only (inv.2, known.loop-k.out-keeps_length, known.loop-k-test.is)) inv.3 in
+    let e : 2 * known.k.result ≡ (2 * k) + 2 = omega only (known.k.is) in
+    let l1 = length-set out (2 * k) la in
+    let l2 = length-set (set out (2 * k) la) ((2 * k) + 1) lb in
+    ( omega only (known.loop-k-test.is, known.k.is)
+    , inv.1
+    , l2 ∙ l1 ∙ inv.2
+    , ap (λ j. take j (set (set out (2 * k) la) ((2 * k) + 1) lb)) e ∙ s
+      ∙ cc (widened-next d 2 1 2 k, known.k.is, a0, a1, a2, li, ri, known.c.is, known.left.is, known.right.is) )
+
+pub rgb_row-loop-i-preserved {𝓁} : rgb_row-loop-i-preserved-goal {𝓁}
+rgb_row-loop-i-preserved known =
+    let inv = known.loop-i.invariant in
+    let i = known.loop-i.i in
+    let out = known.loop-i.out in
+    let p = known.ycc_to_rgb-p.result in
+    let gives = known.ycc_to_rgb-p.ensures.value in
+    let y0 = read-at known.args.y.now i known.element-y.value known.element-y.is in
+    let b0 = read-at known.args.cb.now i known.element-cb.value known.element-cb.is in
+    let r0 = read-at known.args.cr.now i known.element-cr.value known.element-cr.is in
+    let s = step3 out (rgb_of known.args.y.now known.args.cb.now known.args.cr.now i) (3 * i) p.0 p.1 p.2
+      (omega only (inv.2, known.loop-i.out-keeps_length, known.loop-i-test.is)) inv.5 in
+    let e : 3 * known.i.result ≡ (3 * i) + 3 = omega only (known.i.is) in
+    let l1 = length-set out (3 * i) p.0 in
+    let l2 = length-set (set out (3 * i) p.0) ((3 * i) + 1) p.1 in
+    let l3 = length-set (set (set out (3 * i) p.0) ((3 * i) + 1) p.1) ((3 * i) + 2) p.2 in
+    ( omega only (known.loop-i-test.is, known.i.is)
+    , inv.1
+    , l3 ∙ l2 ∙ l1 ∙ inv.2
+    , inv.3
+    , inv.4
+    , ap (λ j. take j (set (set (set out (3 * i) p.0) ((3 * i) + 1) p.1) ((3 * i) + 2) p.2)) e ∙ s
+      ∙ cc (rgb_of-next known.args.y.now known.args.cb.now known.args.cr.now i, known.i.is, y0, b0, r0,
+            gives.0, gives.1, gives.2) )
+
+pub gray_row-loop-i-preserved {𝓁} : gray_row-loop-i-preserved-goal {𝓁}
+gray_row-loop-i-preserved known =
+    let inv = known.loop-i.invariant in
+    let i = known.loop-i.i in
+    let out = known.loop-i.out in
+    let v = known.element-y.value in
+    let y0 = read-at known.args.y.now i v known.element-y.is in
+    let s = step3 out (gray_of known.args.y.now i) (3 * i) v v v
+      (omega only (inv.2, known.loop-i.out-keeps_length, known.loop-i-test.is)) inv.3 in
+    let e : 3 * known.i.result ≡ (3 * i) + 3 = omega only (known.i.is) in
+    let l1 = length-set out (3 * i) v in
+    let l2 = length-set (set out (3 * i) v) ((3 * i) + 1) v in
+    let l3 = length-set (set (set out (3 * i) v) ((3 * i) + 1) v) ((3 * i) + 2) v in
+    ( omega only (known.loop-i-test.is, known.i.is)
+    , inv.1
+    , l3 ∙ l2 ∙ l1 ∙ inv.2
+    , ap (λ j. take j (set (set (set out (3 * i) v) ((3 * i) + 1) v) ((3 * i) + 2) v)) e ∙ s
+      ∙ cc (gray_of-next known.args.y.now i, known.i.is, y0) )
+
 -- ---- Huffman decoding
 
 pub search-zero : (c v : List ℕ) (b f : ℕ) → search_from c v b f 0 ≡ 0
@@ -203,7 +624,8 @@ pub ruleset default_tactic =
     (auto, with_elements, with_lists, with_powers, elements, lengths, append-nil, append_assoc, run-next, first-next,
      codes-next, valid-next, widened-next, blended-next, valid-stays, zero_upto-at, dequantized-next, ac_fold-next,
      pass-pos, rest_of-pos, search-pos, lookup-next, lookup-length, pow2-le16, pass-zero, rest_of-zero,
-     rest_of-done, search-zero, skip_from-pos, skip_from-stop, padded-next)
+     rest_of-done, search-zero, skip_from-pos, skip_from-stop, padded-next, lanes, written_next, rgb_of-next,
+     gray_of-next, take-whole, zero_upto-stays, padded-take, read-at, read-or, row_of-next, transposed-next, length-blended, at-blended, get_or-zip_with, get_or-map)
 
 pub canonical-returns-then-code-pow2 {𝓁} : canonical-returns-then-code-pow2-goal {𝓁}
 canonical-returns-then-code-pow2 known =
